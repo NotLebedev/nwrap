@@ -1,0 +1,115 @@
+# podman-nix-dev
+
+A small Nushell launcher that runs an existing flake's `nix develop` inside a
+disposable **rootless Podman** container on native Linux — no Bash wrapper, no
+shell-string interpolation: Podman is invoked with a plain argument list. Nix
+still starts its normal Bash dev shell; only the surrounding filesystem and
+network namespace are the container's.
+
+## Files
+
+| File                 | Purpose                                                        |
+|----------------------|----------------------------------------------------------------|
+| `podman-nix-dev.nu`  | The launcher (Nushell).                                        |
+| `Containerfile`      | Minimal generic base image: `debian:bookworm-slim` + Git + CA certificates. No Nix, no project tools. |
+
+## How it works
+
+- `podman run --userns=keep-id --rm` — disposable container; files you write
+  into the checkout are owned by your host user (via keep-id mapping).
+- Bind mounts:
+  - `<current directory>` → `/workspace` (read-write, working directory)
+  - `/nix/store` → `/nix/store` (read-only)
+  - `/nix/var/nix/daemon-socket` → `/nix/var/nix/daemon-socket` (read-only)
+  - fresh `mktemp -d` host dir → `/home/nixdev` (writable, disposable `HOME`,
+    removed after the run)
+- The host `nix` executable is resolved with `readlink -f` and must live in
+  `/nix/store` (otherwise the launcher refuses to start, with a message).
+  That exact store path is then executed inside the container.
+- Container environment: `NIX_REMOTE=daemon`,
+  `NIX_EXTRA_EXPERIMENTAL_FEATURES=nix-command flakes`, `HOME=/home/nixdev`,
+  and a `PATH` whose first entry is the store directory containing `nix`.
+- `-it` is added **only** when the launcher's stdin is a terminal; non-
+  interactive runs never get a forced TTY.
+- The launcher's exit status is the exit status of `nix develop`.
+- No sudo, no privileged mode, no host relabeling, no `trusted-users` changes.
+  (An untrusted daemon client is fine: `nix store info` shows `Trusted: 0`
+  from inside the container.)
+
+Diagnostics: if `/nix/var/nix/daemon-socket` is missing or contains no socket,
+the launcher exits with a clear "is the daemon running?" message before
+starting the container.
+
+## Build
+
+```sh
+podman build -t podman-nix-dev .
+```
+
+The image name is overridable at run time:
+
+```sh
+PODMAN_NIX_DEV_IMAGE=my/base:1 nu podman-nix-dev.nu -- .#myshell
+```
+
+## Usage
+
+Run from the root of the flake you want to develop. The `--` separates the
+launcher from the arguments (otherwise Nushell would parse `nix develop`'s
+flags itself). Everything after it is forwarded to `nix develop` **unchanged**,
+including named shells and `--command` arguments containing spaces:
+
+```sh
+# interactive default dev shell
+nu podman-nix-dev.nu --
+
+# interactive named dev shell
+nu podman-nix-dev.nu -- .#myshell
+
+# non-interactive; no TTY is forced
+nu podman-nix-dev.nu -- --command nix store info
+nu podman-nix-dev.nu -- --command sh -c 'echo "args with spaces survive"; exit 7'
+```
+
+## Tested on this host
+
+Host: rootless podman 6.1.4 (uid 1000, subuid range configured), Determinate
+Nix 3.24.3 / nix 2.35.6 with a local `nix-daemon` (`trusted-users = root`),
+Nushell 0.116.1, x86_64-linux.
+
+Fixture: a temporary flake at `/tmp/podman-nix-fixture` with two dev shells
+(`default`, `named`) whose `shellHook` exports `FIXTURE_SHELL` — an existing
+project was not modified. (The fixture pins `system = "x86_64-linux"` because
+Determinate Nix's default pure-eval makes `builtins.currentSystem`
+unavailable; with plain Nix, `builtins.currentSystem` works as usual.)
+
+Ran and passed:
+
+1. **Daemon reachability** — `nu podman-nix-dev.nu -- --command nix store info`
+   printed `Store URL: daemon`, `Trusted: 0` from inside the container.
+2. **Default dev shell activation** — `--command sh -c '...'` ran with
+   `FIXTURE_SHELL=default`, working directory `/workspace`, user `artemiy`.
+3. **Named dev shell activation** — `.#named` activated
+   (`FIXTURE_SHELL=named`), including a store build of the named shell's
+   derivation via the daemon from inside the container.
+4. **File ownership** — a file written inside the container appears on the
+   host owned by `artemiy` (uid 1000), mode 644.
+5. **Spaces + exit status** — `--command sh -c 'echo "got: hello world
+   this has spaces"; exit 7'` printed the spaced string intact and the
+   launcher exited with `7`.
+6. **Interactive (real pty, via `script -qec`)** — the dev shell started a
+   live Bash prompt inside the container, ran commands, and a file created in
+   the shell was owned by the invoking user.
+7. **Image override** — `PODMAN_NIX_DEV_IMAGE=debian:bookworm-slim` ran the
+   same flow on the raw base image (proving the image name is used from the
+   environment; `git` absent there confirms it was not the built image).
+8. **Non-store `nix` diagnostic** — with a non-store fake `nix` first on
+   `PATH`, the launcher refused to start (exit 127) with the
+   "not inside /nix/store" message.
+9. **Failed `nix develop` propagation** — `.#doesnotexist` surfaced the nix
+   error and the launcher exited non-zero.
+
+Not runnable here: the *missing daemon socket* diagnostic was reviewed in
+code but not exercised, since testing it requires hiding
+`/nix/var/nix/daemon-socket` from the host (too invasive for this machine).
+Everything else above was actually executed.
