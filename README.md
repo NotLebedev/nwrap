@@ -12,6 +12,7 @@ network namespace are the container's.
 |----------------------|----------------------------------------------------------------|
 | `podman-nix-dev.nu`  | The launcher (Nushell).                                        |
 | `Containerfile`      | Minimal generic base image: `debian:bookworm-slim` + Git + CA certificates. No Nix, no project tools. |
+| `test/`              | Standalone test suite (`nu test/tests.nu`) + fixture flake in `test/fixtures/`. |
 
 ## How it works
 
@@ -70,6 +71,42 @@ nu podman-nix-dev.nu -- .#myshell
 nu podman-nix-dev.nu -- --command nix store info
 nu podman-nix-dev.nu -- --command sh -c 'echo "args with spaces survive"; exit 7'
 ```
+
+## Tests
+
+The suite is a plain standalone Nushell script using `std/assert` (no nupm
+package required), following the "standalone tests" pattern from the
+[Nushell testing chapter](https://www.nushell.sh/book/testing.html#standalone-tests):
+
+tests.nu
+├── test/fixtures/   # fixture flake (flake.nix + flake.lock), not a real project
+└── test/tests.nu    # the suite
+
+Run it (works from any directory):
+
+```sh
+nu test/tests.nu
+```
+
+Exit status is 0 when every test passed or was skipped, 1 on failure.
+
+* **Unit tests** (always run, only need `nu`): the launcher parses; a host
+  `nix` that does not resolve into `/nix/store` is rejected before any
+  container starts.
+* **Integration tests** (skipped with a reason when the host lacks the
+  prerequisites — rootless podman, store-provided `nix`, running nix daemon,
+  x86_64, test image): daemon reachability with `Trusted: 0`, default and
+  named dev shell activation, file ownership via keep-id, argument-with-
+  spaces + nonzero exit status propagation, failed-`nix develop` propagation,
+  and `PODMAN_NIX_DEV_IMAGE` override.
+
+If the `podman-nix-dev` image is not present, the suite builds it from the
+repo's `Containerfile`; if that is not possible (e.g. no network) the
+integration tests are skipped.
+
+Note: the tests invoke the launcher in a child `nu` with a non-TTY stdin, so
+they exercise the non-interactive path; the interactive (pty) path was
+verified manually with `script -qec` (see below).
 
 ## Tested on this host
 
