@@ -15,36 +15,232 @@
 #   * A fresh temporary directory on the host is bind-mounted as a writable,
 #     disposable HOME inside the container.
 #
-# Usage (the `--` keeps Nushell from parsing `nix develop`'s flags):
-#   nu podman-nix-dev.nu --                           # interactive default dev shell
-#   nu podman-nix-dev.nu -- .#myshell                 # interactive named dev shell
-#   nu podman-nix-dev.nu -- --command sh -c 'echo hi' # non-interactive
+# Options (CLI flags win over config files):
 #
-# Every argument after the script is forwarded unchanged to `nix develop`.
-# Podman is invoked directly with an argument list (no Bash wrapper).
+#   --image <name>         container image (default: podman-nix-dev)
+#   --mount <spec>         extra bind mount, repeatable.
+#                          spec: <host-path>:<container-path>[:ro]
+#                          e.g. --mount ~/.pi:/home/nixdev/.pi
+#   --environment <K=V>    extra container environment variable, repeatable
+#   --home-dir <path>      container path of the disposable HOME
+#                          (default: /home/nixdev)
+#   --config <path>        use an explicit config file (disables discovery)
+#   --no-config            ignore all config files
 #
-# The container image defaults to "podman-nix-dev"; override it with the
-# PODMAN_NIX_DEV_IMAGE environment variable:
-#   PODMAN_NIX_DEV_IMAGE=my/base:1 nu podman-nix-dev.nu -- .#myshell
+# Config files (NUON), discovered in this order, project overrides user:
+#   1. ./.podman-nix-dev.nuon
+#   2. $XDG_CONFIG_HOME/podman-nix-dev/config.nuon   (default ~/.config/...)
 #
-# Exit status is the exit status of `nix develop`.
+#   {
+#     image: "my/base:1"
+#     home-dir: "/home/nixdev"
+#     mounts: ["~/.pi:/home/nixdev/.pi", "/some/dir:/ro-view:ro"]
+#     env: { SOME_KEY: "value" }
+#   }
+#
+# Precedence: CLI flags > project config > user config > PODMAN_NIX_DEV_IMAGE
+# (image only) > built-in defaults. `mounts` lists are concatenated, `env`
+# records are merged (later source wins on key collision).
+#
+# Usage (the `--` separates the launcher flags from `nix develop`'s args):
+#   nu podman-nix-dev.nu --                                  # default dev shell
+#   nu podman-nix-dev.nu -- .#myshell                        # named dev shell
+#   nu podman-nix-dev.nu --mount ~/.pi:/home/nixdev/.pi -- --command pi
+#   nu podman-nix-dev.nu -- --command sh -c 'echo hi'        # non-interactive
+#
+# Everything after `--` is forwarded to `nix develop` unchanged. Podman is
+# invoked directly with an argument list (no Bash wrapper). The launcher's
+# exit status is the exit status of `nix develop`. No sudo, no privileged
+# mode, no host relabeling, no trusted-users changes.
 
-def main [...nix_args: any] {
+# ---------------------------------------------------------------------------
+# Helpers (also used by test/tests.nu via `source`)
+# ---------------------------------------------------------------------------
+
+# Parse a mount spec "<host>:<container>[:ro]" (or "<container>[:ro]" for an
+# anonymous volume). Returns {host, container, mode} with host null for
+# anonymous volumes and mode "ro"/"rw".
+def parse-mount [spec: string] {
+  let trimmed = $spec | str trim
+  if $trimmed == "" {
+    error make {msg: "empty mount spec"}
+  }
+  let parts = $trimmed | split row ":"
+  let last = $parts | last
+  let has_mode = (($last == "ro") or ($last == "rw"))
+  let mode = (if $has_mode { $last } else { "rw" })
+  let body = (if $has_mode {
+    if ($parts | length) == 1 {
+      error make {msg: $"mount spec ($spec) has a mode but no path"}
+    }
+    $parts | first (($parts | length) - 1)
+  } else {
+    $parts
+  })
+  if ($body | length) >= 2 {
+    let host = ($body | first)
+    let container = $body | skip 1 | str join ":"
+    if not (($host | str starts-with "/") or ($host | str starts-with "~")) {
+      error make {msg: $"host path in mount spec ($spec) must be absolute or start with ~"}
+    }
+    if $container == "" {
+      error make {msg: $"empty container path in mount spec ($spec)"}
+    }
+    {host: $host, container: $container, mode: $mode}
+  } else if ($body | length) == 1 {
+    {host: null, container: ($body | first), mode: $mode}
+  } else {
+    error make {msg: $"unparsable mount spec: ($spec)"}
+  }
+}
+
+# Expand ~ in a host path.
+def expand-host-path [p: string] {
+  $p | path expand
+}
+
+# Validate one config file's content (any NUON value) and normalize it to
+# {image, home-dir, mounts, env}.
+def normalize-config [cfg: any, where: string] {
+  if not (($cfg | describe) | str starts-with "record") {
+    error make {msg: $"config file ($where) must contain a NUON record, got: ($cfg | describe)"}
+  }
+  for k in ($cfg | columns) {
+    if not (($k == "image") or ($k == "home-dir") or ($k == "mounts") or ($k == "env")) {
+      print -e $"warning: unknown key '($k)' in config file ($where); ignoring"
+    }
+  }
+  let image = ($cfg.image? | default null)
+  if $image != null and ($image | describe) != "string" {
+    error make {msg: $"config file ($where): 'image' must be a string"}
+  }
+  let home_dir = ($cfg."home-dir"? | default null)
+  if $home_dir != null and ($home_dir | describe) != "string" {
+    error make {msg: $"config file ($where): 'home-dir' must be a string"}
+  }
+  let mounts = ($cfg.mounts? | default [])
+  if not (($mounts | describe) | str starts-with "list") {
+    error make {msg: $"config file ($where): 'mounts' must be a list of '<host>:<container>[:ro]' strings"}
+  }
+  for m in $mounts {
+    if ($m | describe) != "string" {
+      error make {msg: $"config file ($where): 'mounts' entries must be strings, got: ($m | describe)"}
+    }
+  }
+  let env_rec = ($cfg.env? | default {})
+  if not (($env_rec | describe) | str starts-with "record") {
+    error make {msg: $"config file ($where): 'env' must be a record of KEY = value"}
+  }
+  {
+    image: $image
+    home-dir: $home_dir
+    mounts: $mounts
+    env: $env_rec
+  }
+}
+
+# Load and merge the discovered config files. Returns a normalized record
+# {image, home-dir, mounts, env} with image/home-dir possibly null.
+def load-configs [explicit?: string, no_config?: bool] {
+  let empty = {image: null, home-dir: null, mounts: [], env: {}}
+  let no_config = ($no_config | default false)
+  if $no_config {
+    $empty
+  } else if $explicit != null {
+    let p = ($explicit | path expand)
+    if not ($p | path exists) {
+      error make {msg: $"config file not found: ($p)"}
+    }
+    let cfg = (open --raw $p | from nuon)
+    normalize-config $cfg $p
+  } else {
+    let xdg = ($env.XDG_CONFIG_HOME? | default ($nu.home-dir | path join ".config"))
+    let user_path = ($xdg | path join "podman-nix-dev" | path join "config.nuon")
+    let proj_path = ($env.PWD | path join ".podman-nix-dev.nuon")
+
+    let user_cfg = (if ($user_path | path exists) {
+      let c = (open --raw $user_path | from nuon)
+      print -e $"using user config: ($user_path)"
+      normalize-config $c $user_path
+    } else { $empty })
+
+    let proj_cfg = (if ($proj_path | path exists) {
+      let c = (open --raw $proj_path | from nuon)
+      print -e $"using project config: ($proj_path)"
+      normalize-config $c $proj_path
+    } else { $empty })
+
+    {
+      image: ($proj_cfg.image? | default $user_cfg.image?)
+      home-dir: ($proj_cfg."home-dir"? | default $user_cfg."home-dir"?)
+      mounts: ($user_cfg.mounts? | append $proj_cfg.mounts?)
+      env: ($user_cfg.env? | merge $proj_cfg.env?)
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main [
+  --image: string,
+  --mount: string,
+  --environment: string,
+  --home-dir: string,
+  --config: string,
+  --no-config,
+  ...nix_args: any
+] {
   # Arguments that Nushell parses as non-strings (numbers, booleans, ...)
   # are converted back to the text the user typed. Quoted arguments already
   # arrive as strings and pass through unchanged.
   let nix_args = $nix_args | each { |a| $a | into string }
+
   # ---------------------------------------------------------------------
-  # Container image (overridable)
+  # Options: flags > config > environment > defaults
   # ---------------------------------------------------------------------
-  let image_env = $env.podman_nix_dev_image?
-  let image = if $image_env == null {
-    "podman-nix-dev"
-  } else if ($image_env | str trim | is-empty) {
-    "podman-nix-dev"
+  let cfg = load-configs ($config) $no_config
+
+  let image_flag = ($image | default "") | str trim
+  let image = if $image_flag != "" {
+    $image_flag
+  } else if $cfg.image? != null {
+    ($cfg.image? | str trim)
   } else {
-    $image_env | str trim
+    ($env.podman_nix_dev_image? | default "") | str trim
   }
+  let image = (if $image == "" { "podman-nix-dev" } else { $image })
+
+  let home_dir_flag = ($home_dir | default "") | str trim
+  let home_dir = if $home_dir_flag != "" {
+    $home_dir_flag
+  } else if $cfg."home-dir"? != null {
+    ($cfg."home-dir"? | str trim)
+  } else {
+    "/home/nixdev"
+  }
+  if not ($home_dir | str starts-with "/") {
+    print -e $"error: --home-dir / 'home-dir' must be an absolute container path, got: ($home_dir)"
+    exit 2
+  }
+
+  # Mounts: user config + project config (already concatenated), then flags.
+  let mounts = ($cfg.mounts? | append ($mount | default [])) | each { |m| parse-mount $m }
+  for m in $mounts {
+    if $m.host != null {
+      let host = (expand-host-path $m.host)
+      if not ($host | path exists) {
+        print -e $"warning: host path for mount ($m.host) does not exist; podman will create it"
+      }
+    }
+  }
+
+  # Environment: config record, then --environment flags, then the fixed set
+  # (the fixed set is appended last so it always wins).
+  let env_specs = ($cfg.env? | columns | each { |k|
+    $"($k)=($cfg.env? | get $k | into string)"
+  })
+  let env_specs = $env_specs | append ($environment | default [])
 
   # ---------------------------------------------------------------------
   # Resolve the host `nix` executable into the store
@@ -89,20 +285,35 @@ def main [...nix_args: any] {
   let nix_bin_dir = $nix_real | path dirname
   let interactive = is-terminal
 
+  let mount_args = $mounts | each { |m|
+    if $m.host == null {
+      $"--volume=($m.container):($m.mode)"
+    } else {
+      $"--volume=((expand-host-path $m.host)):($m.container):($m.mode)"
+    }
+  }
+  let env_args = $env_specs | each { |e| $"--env=($e)" }
+
   let podman_args = [
     "run"
     "--userns=keep-id"
     "--rm"
+    "--pull=never"
     "--workdir=/workspace"
     $"--volume=($env.PWD):/workspace"
     "--volume=/nix/store:/nix/store:ro"
     $"--volume=($sock_dir):($sock_dir):ro"
-    $"--volume=($home_host):/home/nixdev"
-    "--env=NIX_REMOTE=daemon"
-    "--env=NIX_EXTRA_EXPERIMENTAL_FEATURES=nix-command flakes"
-    "--env=HOME=/home/nixdev"
-    $"--env=PATH=($nix_bin_dir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    $"--volume=($home_host):($home_dir)"
   ]
+  let podman_args = $podman_args
+    | append $mount_args
+    | append $env_args
+    | append [
+      "--env=NIX_REMOTE=daemon"
+      "--env=NIX_EXTRA_EXPERIMENTAL_FEATURES=nix-command flakes"
+      $"--env=HOME=($home_dir)"
+      $"--env=PATH=($nix_bin_dir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ]
 
   # -it only when actually attached to a terminal; non-interactive runs must
   # not get a forced TTY. Forward caller arguments to `nix develop` unchanged.

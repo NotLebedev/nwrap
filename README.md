@@ -72,6 +72,42 @@ nu podman-nix-dev.nu -- --command nix store info
 nu podman-nix-dev.nu -- --command sh -c 'echo "args with spaces survive"; exit 7'
 ```
 
+## Options and configuration
+
+Options can be given as flags or in NUON config files. Precedence: CLI flags >
+project config (`./.podman-nix-dev.nuon`) > user config
+(`$XDG_CONFIG_HOME/podman-nix-dev/config.nuon`, default `~/.config/...`) >
+`PODMAN_NIX_DEV_IMAGE` (image only) > built-in defaults. `mounts` lists are
+concatenated (user, then project, then flags); `env` records are merged.
+
+| Flag | Config key | Meaning |
+|------|------------|---------|
+| `--image <name>` | `image` | container image (default `podman-nix-dev`) |
+| `--mount <host>:<container>[:ro]` (repeatable) | `mounts` | extra bind mount; host path must be absolute or start with `~` |
+| `--environment KEY=VALUE` (repeatable) | `env` | extra container environment variable |
+| `--home-dir <path>` | `home-dir` | container path of the disposable HOME (default `/home/nixdev`) |
+| `--config <file>` | – | use this config file instead of discovery |
+| `--no-config` | – | ignore all config files |
+
+Example: run the `pi` agent inside the container with your host `~/.pi`:
+
+```nuon
+# ~/.config/podman-nix-dev/config.nuon
+{
+  mounts: ["~/.pi:/home/nixdev/.pi"]
+}
+```
+
+```sh
+nu podman-nix-dev.nu -- --command pi
+# or one-off, without a config file:
+nu podman-nix-dev.nu --mount ~/.pi:/home/nixdev/.pi -- --command pi
+```
+
+Containers are started with `--pull=never`: a missing image fails immediately
+with `image not known` instead of attempting a registry pull. Build the image
+first with `podman build -t podman-nix-dev .`.
+
 ## Tests
 
 The suite is a plain standalone Nushell script using `std/assert` (no nupm
@@ -108,13 +144,19 @@ Note: the tests invoke the launcher in a child `nu` with a non-TTY stdin, so
 they exercise the non-interactive path; the interactive (pty) path was
 verified manually with `script -qec` (see below).
 
+## Test timing
+
+The whole suite runs in about 10 seconds. An earlier slow run was caused by
+the missing-image test letting podman pull from the registry (it hung on
+network); `--pull=never` removed that. The runner prints each test's duration.
+
 ## Tested on this host
 
 Host: rootless podman 6.1.4 (uid 1000, subuid range configured), Determinate
 Nix 3.24.3 / nix 2.35.6 with a local `nix-daemon` (`trusted-users = root`),
 Nushell 0.116.1, x86_64-linux.
 
-Fixture: a temporary flake at `/tmp/podman-nix-fixture` with two dev shells
+Fixture: the flake in `test/fixtures/` with two dev shells
 (`default`, `named`) whose `shellHook` exports `FIXTURE_SHELL` — an existing
 project was not modified. (The fixture pins `system = "x86_64-linux"` because
 Determinate Nix's default pure-eval makes `builtins.currentSystem`

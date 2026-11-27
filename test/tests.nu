@@ -35,13 +35,15 @@ def have [tool: string] {
 
 # Run the launcher in a child `nu` process with a NON-TTY stdin (so the
 # launcher takes its non-interactive path and never forces a TTY), with the
-# CWD set to $cwd (the fixture flake by default). Returns the `complete`
-# record: {exit_code, stdout, stderr}.
-def run-launcher [args: list, cwd?: string] {
+# CWD set to $cwd (the fixture flake by default). $largs are launcher flags
+# (before `--`), $args are the `nix develop` arguments (after `--`).
+# Returns the `complete` record: {exit_code, stdout, stderr}.
+def run-launcher [largs: list, args: list, cwd?: string] {
+  let l = $largs | each { |x| $x | into string }
   let a = $args | each { |x| $x | into string }
   let dir = ($cwd | default $fixture)
   cd $dir
-  let out = (open --raw /dev/null | ^$nu_exe --no-config-file $launcher "--" ...$a | complete)
+  let out = (open --raw /dev/null | ^$nu_exe --no-config-file $launcher ...$l "--" ...$a | complete)
   cd $repo_root
   $out
 }
@@ -102,7 +104,7 @@ def test-02-non-store-nix-is-rejected [] {
   "#!/bin/sh\nexit 3\n" | save $fake
   ^chmod +x $fake | complete | ignore
   # `PATH` is a list in Nushell; prepend the fake bin dir as a list.
-  let out = (with-env {PATH: ([$d] | append $env.PATH)} { run-launcher [] })
+  let out = (with-env {PATH: ([$d] | append $env.PATH)} { run-launcher [] [] })
   rm -rf $d
   assert equal $out.exit_code 127
   assert str contains $out.stderr "not inside /nix/store"
@@ -118,7 +120,7 @@ def test-03-missing-image-fails-cleanly [] {
   # No image required here; a clearly-missing localhost image must make the
   # run fail without hanging on a pull attempt.
   let out = (with-env {PODMAN_NIX_DEV_IMAGE: "localhost/definitely-missing-image:12345"} {
-    run-launcher ["--command", "true"]
+    run-launcher [] ["--command", "true"]
   })
   assert ($out.exit_code != 0) "expected a nonzero exit for a missing image"
   assert str contains $out.stderr "image"
@@ -130,7 +132,7 @@ def test-04-store-info-reaches-daemon [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher ["--command", "nix", "store", "info"]
+  let out = run-launcher [] ["--command", "nix", "store", "info"]
   assert ($out.exit_code == 0) $"nix store info failed in container: ($out.stderr)"
   # `nix store info` writes its report to stderr.
   assert str contains $out.stderr "Store URL: daemon"
@@ -144,7 +146,7 @@ def test-05-default-dev-shell-activates [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher ["--command", "sh", "-c", 'printf "shell=%s cwd=%s uid=%s" "$FIXTURE_SHELL" "$(pwd)" "$(id -u)"']
+  let out = run-launcher [] ["--command", "sh", "-c", 'printf "shell=%s cwd=%s uid=%s" "$FIXTURE_SHELL" "$(pwd)" "$(id -u)"']
   assert ($out.exit_code == 0) $"nix develop failed: ($out.stderr)"
   let line = ($out.stdout | lines | where $it =~ "^shell=" | first)
   assert ($line != null) $"missing shell report line in: ($out.stdout)"
@@ -157,7 +159,7 @@ def test-06-named-dev-shell-activates [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [".#named", "--command", "sh", "-c", 'echo "shell=$FIXTURE_SHELL"']
+  let out = run-launcher [] [".#named", "--command", "sh", "-c", 'echo "shell=$FIXTURE_SHELL"']
   assert ($out.exit_code == 0) $"nix develop .#named failed: ($out.stderr)"
   assert str contains $out.stdout "shell=named"
   "pass"
@@ -171,7 +173,7 @@ def test-07-written-file-owned-by-invoking-user [] {
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   let f = ($fixture | path join "podman-nix-dev-test-written.txt")
   ^rm -f $f | complete | ignore
-  let out = run-launcher ["--command", "sh", "-c", "echo written-from-container > podman-nix-dev-test-written.txt"]
+  let out = run-launcher [] ["--command", "sh", "-c", "echo written-from-container > podman-nix-dev-test-written.txt"]
   assert ($out.exit_code == 0) $"write command failed: ($out.stderr)"
   assert ($f | path exists) "file written in the container is not visible on the host"
   let uid = (^stat -c %u $f | str trim | into int)
@@ -185,7 +187,7 @@ def test-08-argument-with-spaces-and-nonzero-exit [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher ["--command", "sh", "-c", 'echo "got: hello world this has spaces"; exit 7']
+  let out = run-launcher [] ["--command", "sh", "-c", 'echo "got: hello world this has spaces"; exit 7']
   assert equal $out.exit_code 7
   assert str contains $out.stdout "got: hello world this has spaces"
   "pass"
@@ -196,7 +198,7 @@ def test-09-failed-nix-develop-propagates [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [".#doesnotexist", "--command", "true"]
+  let out = run-launcher [] [".#doesnotexist", "--command", "true"]
   assert ($out.exit_code != 0) "expected nonzero exit for an unknown dev shell"
   assert str contains ($out.stdout + $out.stderr) "does not provide attribute"
   "pass"
@@ -212,12 +214,181 @@ def test-10-image-name-overridable [] {
   }
   # The raw base image has no git, while the built test image does: the
   # differing answer proves PODMAN_NIX_DEV_IMAGE selected the other image.
-  let in_built = run-launcher ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo yes || echo no']
+  let in_built = run-launcher [] ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo yes || echo no']
   assert str contains $in_built.stdout "yes"
   let in_raw = (with-env {PODMAN_NIX_DEV_IMAGE: "debian:bookworm-slim"} {
-    run-launcher ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo yes || echo no']
+    run-launcher [] ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo yes || echo no']
   })
   assert str contains $in_raw.stdout "no"
+  "pass"
+}
+
+# ---------------------------------------------------------------------------
+# Configuration & mounts tests
+# ---------------------------------------------------------------------------
+def test-11-parse-mount [] {
+  let nuon1 = (^$nu_exe --no-config-file -c $"source ($launcher); parse-mount '~/.pi:/home/nixdev/.pi' | to nuon" | complete)
+  assert equal $nuon1.exit_code 0
+  let m1 = ($nuon1.stdout | from nuon)
+  assert equal $m1.host "~/.pi"
+  assert equal $m1.container "/home/nixdev/.pi"
+  assert equal $m1.mode "rw"
+
+  let nuon2 = (^$nu_exe --no-config-file -c $"source ($launcher); parse-mount '/data:/ro-view:ro' | to nuon" | complete)
+  let m2 = ($nuon2.stdout | from nuon)
+  assert equal $m2.host "/data"
+  assert equal $m2.container "/ro-view"
+  assert equal $m2.mode "ro"
+
+  # container path containing a colon (after the host)
+  let nuon3 = (^$nu_exe --no-config-file -c $"source ($launcher); parse-mount '/a:/b:c:ro' | to nuon" | complete)
+  let m3 = ($nuon3.stdout | from nuon)
+  assert equal $m3.container "/b:c"
+  assert equal $m3.mode "ro"
+
+  # relative host path must be rejected
+  let bad = (^$nu_exe --no-config-file -c $"source ($launcher); parse-mount 'relative/path:/x'" | complete)
+  assert ($bad.exit_code != 0) "relative host path must be rejected"
+  assert str contains $bad.stderr "must be absolute"
+
+  # anonymous volume (container path only)
+  let nuon4 = (^$nu_exe --no-config-file -c $"source ($launcher); parse-mount 'tmpvol:ro' | to nuon" | complete)
+  let m4 = ($nuon4.stdout | from nuon)
+  assert equal $m4.host null
+  assert equal $m4.container "tmpvol"
+  assert equal $m4.mode "ro"
+  "pass"
+}
+
+def test-12-config-discovery-and-merge [] {
+  let d = (^mktemp -d | str trim)   # fake project dir
+  let xdg = (^mktemp -d | str trim)  # fake XDG_CONFIG_HOME
+  let user_dir = ($xdg | path join "podman-nix-dev")
+  mkdir $user_dir
+  '{
+    image: "user-image"
+    mounts: ["/u:/u:ro"]
+    env: { U: "u", BOTH: "user" }
+  }' | save ($user_dir | path join "config.nuon")
+  '{
+    image: "proj-image"
+    mounts: ["/p:/p:rw"]
+    env: { BOTH: "proj", P: "p" }
+  }' | save ($d | path join ".podman-nix-dev.nuon")
+
+  let out = (with-env {XDG_CONFIG_HOME: $xdg} {
+    ^$nu_exe --no-config-file -c $"cd ($d); source ($launcher); load-configs | to nuon" | complete
+  })
+  rm -rf $d $xdg
+  assert equal $out.exit_code 0
+  let cfg = ($out.stdout | from nuon)
+  # project wins for image/env keys; mounts concatenate (user then project)
+  assert equal $cfg.image "proj-image"
+  assert equal $cfg.mounts ["/u:/u:ro", "/p:/p:rw"]
+  assert equal $cfg.env.BOTH "proj"
+  assert equal $cfg.env.U "u"
+  assert equal $cfg.env.P "p"
+  "pass"
+}
+
+def test-13-mount-flag-read-write [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  "marker-flag" | save ($d | path join "marker.txt")
+  let out = run-launcher ["--mount", $"($d):/extra:rw"] ["--command", "sh", "-c", "cat /extra/marker.txt && echo inner > /extra/inner.txt"]
+  let f = ($d | path join "inner.txt")
+  let landed = ($f | path exists)
+  let content = (if $landed { $f | open | str trim } else { "" })
+  rm -rf $d
+  assert ($out.exit_code == 0) $"mount flag run failed: ($out.stderr)"
+  assert str contains $out.stdout "marker-flag"
+  assert $landed "file written through the mount must land on the host"
+  assert equal $content "inner"
+  "pass"
+}
+
+def test-14-config-file-mounts-and-env [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  "marker-cfg" | save ($d | path join "m.txt")
+  let cfg_path = ($d | path join "cfg.nuon")
+  {mounts: [$"($d):/cfgextra:rw"], env: {FROM_CONFIG: "config-value"}} | to nuon | save $cfg_path
+  let out = run-launcher ["--config", $cfg_path] ["--command", "sh", "-c", "cat /cfgextra/m.txt && echo cfg=$FROM_CONFIG"]
+  rm -rf $d
+  assert ($out.exit_code == 0) $"config run failed: ($out.stderr)"
+  assert str contains $out.stdout "marker-cfg"
+  assert str contains $out.stdout "cfg=config-value"
+  "pass"
+}
+
+def test-15-environment-flag-and-ro-mount [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  "ro-data" | save ($d | path join "ro.txt")
+  let out = (run-launcher
+    ["--environment", "FLAG_ENV=from-flag", "--mount", $"($d):/ro:ro"]
+    ["--command", "sh", "-c", 'echo "env=$FLAG_ENV"; cat /ro/ro.txt; touch /ro/x 2>/dev/null && echo writable || echo ro-denied'])
+  rm -rf $d
+  assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
+  assert str contains $out.stdout "env=from-flag"
+  assert str contains $out.stdout "ro-data"
+  assert str contains $out.stdout "ro-denied"
+  assert (not ($out.stdout | str contains "writable"))
+  "pass"
+}
+
+def test-16-image-flag-overrides-config [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  let raw = "debian:bookworm-slim"
+  if (^podman image exists $raw | complete | get exit_code) != 0 {
+    print $"SKIP: raw image ($raw) not present"
+    return "skip"
+  }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  let cfg_path = ($d | path join "cfg.nuon")
+  # Config asks for the built image (has git); the flag must win (raw image: no git).
+  {image: "podman-nix-dev"} | to nuon | save $cfg_path
+  let out = (run-launcher ["--config", $cfg_path, "--image", $raw]
+    ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo has-git || echo no-git'])
+  rm -rf $d
+  assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
+  assert str contains $out.stdout "no-git"
+  "pass"
+}
+
+def test-17-no-config-ignores-project-config [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let cfg = ($fixture | path join ".podman-nix-dev.nuon")
+  ^rm -f $cfg | complete | ignore
+  try {
+    {env: {FROM_CONFIG: "should-not-appear"}} | to nuon | save $cfg
+    let out = (run-launcher ["--no-config"]
+      ["--command", "sh", "-c", 'test -z "$FROM_CONFIG" && echo env-absent || echo env-leaked'])
+    assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
+    assert str contains $out.stdout "env-absent"
+  } finally {
+    ^rm -f $cfg | complete | ignore
+  }
   "pass"
 }
 
@@ -236,10 +407,18 @@ def main [] {
     {name: "08 spaces in args + nonzero exit",      run: {|| test-08-argument-with-spaces-and-nonzero-exit}}
     {name: "09 failed nix develop propagates",      run: {|| test-09-failed-nix-develop-propagates}}
     {name: "10 image name overridable",             run: {|| test-10-image-name-overridable}}
+    {name: "11 parse-mount",                        run: {|| test-11-parse-mount}}
+    {name: "12 config discovery and merge",         run: {|| test-12-config-discovery-and-merge}}
+    {name: "13 --mount flag read-write",            run: {|| test-13-mount-flag-read-write}}
+    {name: "14 config file mounts and env",         run: {|| test-14-config-file-mounts-and-env}}
+    {name: "15 --environment + ro mount",           run: {|| test-15-environment-flag-and-ro-mount}}
+    {name: "16 --image flag overrides config",      run: {|| test-16-image-flag-overrides-config}}
+    {name: "17 --no-config ignores config",         run: {|| test-17-no-config-ignores-project-config}}
   ]
 
   let results = $tests | each { |t|
     print $"--- ($t.name)"
+    let start = (date now)
     let r = (try {
       do $t.run
     } catch { |e|
@@ -247,7 +426,8 @@ def main [] {
       print $e
       "fail"
     })
-    print $"($t.name): ($r | str uppercase)"
+    let elapsed = ((date now) - $start)
+    print $"($t.name): ($r | str uppercase) in ($elapsed)"
     {name: $t.name, result: $r}
   }
 
