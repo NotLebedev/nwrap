@@ -67,19 +67,16 @@ def integration-gate [] {
   }
 }
 
-# Ensure the default test image exists, building it if needed. Returns null
-# on success or a skip reason otherwise.
+# Refresh the default test image so a stale tag from a previous Containerfile
+# (for example the former Alpine image) cannot mask the current definition.
+# Returns null on success or a skip reason otherwise.
 def ensure-image [] {
-  if (^podman image exists $default_image | complete | get exit_code) == 0 {
-    null
+  print $"building test image ($default_image)..."
+  let b = (cd $repo_root; ^podman build -t $default_image "." | complete)
+  if $b.exit_code != 0 {
+    $"could not build image ($default_image): ($b.stderr)"
   } else {
-    print $"image ($default_image) not present, trying to build it..."
-    let b = (cd $repo_root; ^podman build -t $default_image "." | complete)
-    if $b.exit_code != 0 {
-      $"could not build image ($default_image): ($b.stderr)"
-    } else {
-      null
-    }
+    null
   }
 }
 
@@ -146,7 +143,7 @@ def test-05-default-dev-shell-activates [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [] ["--command", "sh", "-c", 'printf "shell=%s cwd=%s uid=%s" "$FIXTURE_SHELL" "$(pwd)" "$(id -u)"']
+  let out = run-launcher ["--no-config"] ["--command", "sh", "-c", 'printf "shell=%s cwd=%s uid=%s" "$FIXTURE_SHELL" "$(pwd)" "$(id -u)"; test -w /tmp; test "$(stat -f -c %T /tmp)" = tmpfs; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"']
   assert ($out.exit_code == 0) $"nix develop failed: ($out.stderr)"
   let line = ($out.stdout | lines | where $it =~ "^shell=" | first)
   assert ($line != null) $"missing shell report line in: ($out.stdout)"
@@ -207,18 +204,22 @@ def test-09-failed-nix-develop-propagates [] {
 def test-10-image-name-overridable [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
-  let raw = "debian:bookworm-slim"
-  if (^podman image exists $raw | complete | get exit_code) != 0 {
-    print $"SKIP: raw image ($raw) not present and not pulled"
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  let alternate = "alpine:3.22"
+  if (^podman image exists $alternate | complete | get exit_code) != 0 {
+    print $"SKIP: alternate image ($alternate) not present and not pulled"
     return "skip"
   }
-  # Alpine ships a CA bundle; the raw Debian slim image does not.
-  let in_built = run-launcher [] ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no']
-  assert str contains $in_built.stdout "yes"
-  let in_raw = (with-env {PODMAN_NIX_DEV_IMAGE: "debian:bookworm-slim"} {
-    run-launcher [] ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no']
+  # The default image is scratch; the override must select the Alpine image.
+  let in_built = run-launcher [] ["--command", "sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
+  assert ($in_built.exit_code == 0) $"default scratch image failed: ($in_built.stderr)"
+  assert str contains $in_built.stdout "scratch"
+  let in_alternate = (with-env {PODMAN_NIX_DEV_IMAGE: $alternate} {
+    run-launcher [] ["--command", "sh", "-c", 'test -e /etc/alpine-release && echo alpine']
   })
-  assert str contains $in_raw.stdout "no"
+  assert ($in_alternate.exit_code == 0) $"image override failed: ($in_alternate.stderr)"
+  assert str contains $in_alternate.stdout "alpine"
   "pass"
 }
 
@@ -301,7 +302,8 @@ def test-13-mount-flag-read-write [] {
   if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
   let d = (^mktemp -d | str trim)
   "marker-flag" | save ($d | path join "marker.txt")
-  let out = run-launcher ["--mount", $"($d):/extra:rw"] ["--command", "sh", "-c", "cat /extra/marker.txt && echo inner > /extra/inner.txt"]
+  let mount_list = $"[($d):/extra:rw ($d):/extra-ro:ro]"
+  let out = run-launcher ["--mount", $mount_list] ["--command", "sh", "-c", "cat /extra/marker.txt && cat /extra-ro/marker.txt && echo inner > /extra/inner.txt"]
   let f = ($d | path join "inner.txt")
   let landed = ($f | path exists)
   let content = (if $landed { $f | open | str trim } else { "" })
@@ -356,21 +358,20 @@ def test-16-image-flag-overrides-config [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let raw = "debian:bookworm-slim"
-  if (^podman image exists $raw | complete | get exit_code) != 0 {
-    print $"SKIP: raw image ($raw) not present"
+  let alternate = "alpine:3.22"
+  if (^podman image exists $alternate | complete | get exit_code) != 0 {
+    print $"SKIP: alternate image ($alternate) not present"
     return "skip"
   }
   if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
   let d = (^mktemp -d | str trim)
   let cfg_path = ($d | path join "cfg.nuon")
-  # Alpine has CA certificates; the untouched Debian slim image does not.
   {image: "podman-nix-dev"} | to nuon | save $cfg_path
-  let out = (run-launcher ["--config", $cfg_path, "--image", $raw]
-    ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo has-ca || echo no-ca'])
+  let out = (run-launcher ["--config", $cfg_path, "--image", $alternate]
+    ["--command", "sh", "-c", 'test -e /etc/alpine-release && echo alpine'])
   rm -rf $d
   assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
-  assert str contains $out.stdout "no-ca"
+  assert str contains $out.stdout "alpine"
   "pass"
 }
 
@@ -398,15 +399,18 @@ def test-17-tools-flake-adds-sandbox-base-tools [] {
   try {
     {"tools-flake": $fixture} | to nuon | save $user_config
     {"tools-flake": $invalid_flake} | to nuon | save $project_config
+    let probe = 'command -v hello && hello; printf "entrypoint=%s\\n" "$PODMAN_NIX_DEV_TEST_ENTRYPOINT"; printf "tmpdir=%s\\n" "$TMPDIR"; printf "cert=%s\\n" "$SSL_CERT_FILE"; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -d /tmp; test -w /tmp; case "$TMPDIR" in "$HOME"/*|/tmp|/tmp/*) ;; *) exit 11 ;; esac; echo fhs-paths=ok'
     let first = (with-env {XDG_CACHE_HOME: $cache, XDG_CONFIG_HOME: $cache} {
-      run-launcher [] ["--command", "sh", "-c", "command -v hello && hello"] $workspace
+      run-launcher [] ["--command", "sh", "-c", $probe] $workspace
     })
     let first_path = (^readlink -f $linked_output | str trim)
+    let explicit_ca = ($first_path | path join "etc" | path join "ssl" | path join "certs" | path join "ca-bundle.crt")
 
     # CLI must override a bad user setting; project setting stays ignored.
     {"tools-flake": $invalid_flake} | to nuon | save -f $user_config
+    let env_record = {TMPDIR: "/tmp", SSL_CERT_FILE: $explicit_ca} | to nuon
     let second = (with-env {XDG_CACHE_HOME: $cache, XDG_CONFIG_HOME: $cache} {
-      run-launcher ["--tools-flake", $fixture] ["--command", "sh", "-c", "command -v hello && hello"] $workspace
+      run-launcher ["--tools-flake", $fixture, "--environment", $env_record] ["--command", "sh", "-c", $probe] $workspace
     })
     let second_path = (^readlink -f $linked_output | str trim)
     let link_exists = ($linked_output | path exists)
@@ -415,6 +419,12 @@ def test-17-tools-flake-adds-sandbox-base-tools [] {
     assert ($second.exit_code == 0) $"CLI tools flake override failed: ($second.stderr)"
     assert str contains $first.stdout "/nix/store/"
     assert str contains $first.stdout "Hello, world!"
+    assert str contains $first.stdout "entrypoint=from-fixture-enter"
+    assert str contains $first.stdout "tmpdir=/home/nixdev"
+    assert str contains $first.stdout "cert=/etc/ssl/certs/ca-bundle.crt"
+    assert str contains $first.stdout "fhs-paths=ok"
+    assert str contains $second.stdout "tmpdir=/tmp"
+    assert str contains $second.stdout $"cert=($explicit_ca)"
     assert equal $first_path $second_path
     assert $link_exists "tools output should be retained through a cache out-link"
   } finally {

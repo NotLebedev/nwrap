@@ -18,10 +18,10 @@
 # Options (CLI flags win over config files):
 #
 #   --image <name>         container image (default: podman-nix-dev)
-#   --mount <spec>         extra bind mount, repeatable.
+#   --mount <spec-or-list> extra bind mount(s); a list is passed as NUON text.
 #                          spec: <host-path>:<container-path>[:ro]
-#                          e.g. --mount ~/.pi:/home/nixdev/.pi
-#   --environment <K=V>    extra container environment variable, repeatable
+#   --environment <K=V-or-record> extra environment variable(s); a record is
+#                          passed as NUON text.
 #   --home-dir <path>      container path of the disposable HOME
 #                          (default: /home/nixdev)
 #   --tools-flake <path>   user tools flake; must expose packages.<system>.sandboxBase
@@ -100,6 +100,48 @@ def parse-mount [spec: string] {
 # Expand ~ in a host path.
 def expand-host-path [p: string] {
   $p | path expand
+}
+
+# Test a path as a regular executable file, following store symlinks.
+def is-executable-file [p: string] {
+  let regular = (^test -f $p | complete)
+  let executable = (^test -x $p | complete)
+  $regular.exit_code == 0 and $executable.exit_code == 0
+}
+
+def string-list [value: any] {
+  if $value == null {
+    []
+  } else if (($value | describe) | str starts-with "list<") {
+    $value
+  } else if (($value | describe) == "string") {
+    let parsed = (try { $value | from nuon } catch { null })
+    if (($parsed | describe) | str starts-with "list<") { $parsed } else { [$value] }
+  } else {
+    [$value | into string]
+  }
+}
+
+def environment-specs [value: any] {
+  if $value == null { return [] }
+  let parsed = if (($value | describe) == "string") {
+    let decoded = (try { $value | from nuon } catch { $value })
+    if $decoded == null { $value } else { $decoded }
+  } else { $value }
+  if (($parsed | describe) | str starts-with "record") {
+    $parsed | columns | each { |key| $"($key)=($parsed | get $key | into string)" }
+  } else if (($parsed | describe) | str starts-with "list<") {
+    $parsed | each { |item| $item | into string }
+  } else {
+    [$parsed | into string]
+  }
+}
+
+def env-spec-value [specs: list, key: string] {
+  let values = $specs
+    | where { |spec| ($spec | split row "=" | first) == $key }
+    | each { |spec| $spec | split row "=" | skip 1 | str join "=" }
+  if ($values | is-empty) { null } else { $values | last }
 }
 
 # Validate one config file's content (any NUON value) and normalize it to
@@ -197,8 +239,8 @@ def load-configs [explicit?: string, no_config?: bool] {
 # ---------------------------------------------------------------------------
 def main [
   --image: string,
-  --mount: string,
-  --environment: string,
+  --mount: any,
+  --environment: any,
   --home-dir: string,
   --tools-flake: string,
   --config: string,
@@ -253,7 +295,7 @@ def main [
   }
 
   # Mounts: user config + project config (already concatenated), then flags.
-  let mounts = ($cfg.mounts? | append ($mount | default [])) | each { |m| parse-mount $m }
+  let mounts = ($cfg.mounts? | append (string-list $mount)) | each { |m| parse-mount $m }
   for m in $mounts {
     if $m.host != null {
       let host = (expand-host-path $m.host)
@@ -263,12 +305,12 @@ def main [
     }
   }
 
-  # Environment: config record, then --environment flags, then the fixed set
+  # Environment: config record, then --environment value/record, then defaults
   # (the fixed set is appended last so it always wins).
   let env_specs = ($cfg.env? | columns | each { |k|
     $"($k)=($cfg.env? | get $k | into string)"
   })
-  let env_specs = $env_specs | append ($environment | default [])
+  let env_specs = $env_specs | append (environment-specs $environment)
 
   # ---------------------------------------------------------------------
   # Resolve the host `nix` executable into the store
@@ -306,7 +348,7 @@ def main [
   # Build the user tools flake on the host. The stable out-link is a GC root;
   # repeated builds reuse the realized output when the flake is unchanged.
   # ---------------------------------------------------------------------
-  let sandbox_base_bin = if $tools_flake == null {
+  let sandbox_base = if $tools_flake == null {
     null
   } else {
     let cache_home = ($env.XDG_CACHE_HOME? | default ($nu.home-dir | path join ".cache")) | path expand
@@ -348,7 +390,58 @@ def main [
       print -e $"error: tools flake output ($output) has no bin/ directory; expected packages.<system>.sandboxBase to expose tools in bin/"
       exit 2
     }
-    $bin
+    let enter = ($output | path join "enter")
+    let entrypoint = if ($enter | path exists) {
+      if not (is-executable-file $enter) {
+        print -e $"error: tools flake output ($output) has an `enter` path that is not an executable regular file"
+        exit 2
+      }
+      $enter
+    } else { null }
+    let certs = ($output | path join "etc" | path join "ssl" | path join "certs")
+    let certs = if ($certs | path type) == "dir" { $certs } else { null }
+    {bin: $bin, entrypoint: $entrypoint, certs: $certs}
+  }
+
+  let sandbox_base_bin = if $sandbox_base == null { null } else { $sandbox_base.bin }
+  let sandbox_entrypoint = if $sandbox_base == null { null } else { $sandbox_base.entrypoint }
+  let sandbox_certs = if $sandbox_base == null { null } else { $sandbox_base.certs }
+
+  # Prefer the profile's CA bundle when it exposes one. With no runtime
+  # entrypoint, fall back to a host CA bundle mounted under /tmp so scratch
+  # still supports TLS for Nix and common tools.
+  let profile_ca_candidates = if $sandbox_certs == null { [] } else {
+    ["ca-bundle.crt", "ca-certificates.crt", "cert.pem"]
+      | each { |name| $sandbox_certs | path join $name }
+      | where { |p| ($p | path exists) and (($p | path type) != "dir") }
+  }
+  let profile_ca_bundle = if ($profile_ca_candidates | is-empty) { null } else { $profile_ca_candidates | first }
+  let host_ca_candidates = [
+    ($env.NIX_SSL_CERT_FILE? | default "")
+    ($env.SSL_CERT_FILE? | default "")
+    "/etc/ssl/certs/ca-certificates.crt"
+    "/etc/ssl/certs/ca-bundle.crt"
+    "/etc/ssl/cert.pem"
+    "/etc/pki/tls/certs/ca-bundle.crt"
+  ]
+    | uniq
+    | where { |p| $p != "" and ($p | path exists) and (($p | path type) != "dir") }
+    | each { |p| $p | path expand }
+  let host_ca_bundle = if ($host_ca_candidates | is-empty) { null } else { $host_ca_candidates | first }
+  let use_host_ca = $sandbox_entrypoint == null and $profile_ca_bundle == null and $host_ca_bundle != null
+  let ca_bundle_path = if $profile_ca_bundle != null {
+    $"/etc/ssl/certs/($profile_ca_bundle | path basename)"
+  } else if $use_host_ca {
+    "/tmp/podman-nix-dev-ca-bundle.crt"
+  } else {
+    null
+  }
+  let explicit_ssl = env-spec-value $env_specs "SSL_CERT_FILE"
+  let explicit_nix_ssl = env-spec-value $env_specs "NIX_SSL_CERT_FILE"
+  let explicit_node_ca = env-spec-value $env_specs "NODE_EXTRA_CA_CERTS"
+  let has_explicit_ca_env = $explicit_ssl != null or $explicit_nix_ssl != null or $explicit_node_ca != null
+  if $sandbox_entrypoint == null and $ca_bundle_path == null and not $has_explicit_ca_env {
+    print -e "warning: no CA certificate bundle found; HTTPS flake fetches may fail (configure a tools flake with cacert or set SSL_CERT_FILE)"
   }
 
   # ---------------------------------------------------------------------
@@ -365,6 +458,37 @@ def main [
   } else {
     $"($nix_bin_dir):($sandbox_base_bin):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   }
+  # An optional `enter` executable opts the profile into the scratch-compatible
+  # runtime contract and exposes its bin tree at conventional FHS paths. CA
+  # bundle handling is independent of the entrypoint.
+  let sandbox_mount_args = if $sandbox_entrypoint != null {
+    [
+      $"--volume=($sandbox_base_bin):/bin:ro"
+      $"--volume=($sandbox_base_bin):/usr/bin:ro"
+    ]
+  } else { [] }
+  let cert_mount_args = if $sandbox_certs != null {
+    [$"--volume=($sandbox_certs):/etc/ssl/certs:ro"]
+  } else { [] }
+  let cert_mount_args = if $use_host_ca {
+    $cert_mount_args | append $"--volume=($host_ca_bundle):/tmp/podman-nix-dev-ca-bundle.crt:ro"
+  } else { $cert_mount_args }
+  let ssl_default = if $explicit_ssl != null { null } else { $explicit_nix_ssl | default $ca_bundle_path }
+  let nix_ssl_default = if $explicit_nix_ssl != null { null } else { $explicit_ssl | default $ca_bundle_path }
+  let node_ca_default = if $explicit_node_ca != null {
+    null
+  } else {
+    $explicit_nix_ssl | default ($explicit_ssl | default $ca_bundle_path)
+  }
+  let ca_env_specs = [
+    (if $ssl_default == null { null } else { $"SSL_CERT_FILE=($ssl_default)" })
+    (if $nix_ssl_default == null { null } else { $"NIX_SSL_CERT_FILE=($nix_ssl_default)" })
+    (if $node_ca_default == null { null } else { $"NODE_EXTRA_CA_CERTS=($node_ca_default)" })
+  ] | compact
+  let env_specs = $env_specs | append $ca_env_specs
+  let entrypoint_args = if $sandbox_entrypoint != null {
+    [$"--entrypoint=($sandbox_entrypoint)"]
+  } else { [] }
   let interactive = is-terminal
 
   let mount_args = $mounts | each { |m|
@@ -382,12 +506,15 @@ def main [
     "--rm"
     "--pull=never"
     "--workdir=/workspace"
+    "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777"
     $"--volume=($env.PWD):/workspace"
     "--volume=/nix/store:/nix/store:ro"
     $"--volume=($sock_dir):($sock_dir):ro"
     $"--volume=($home_host):($home_dir)"
   ]
   let podman_args = $podman_args
+    | append $sandbox_mount_args
+    | append $cert_mount_args
     | append $mount_args
     | append $env_args
     | append [
@@ -403,6 +530,7 @@ def main [
   # is the container command.
   let podman_args = $podman_args
     | append (if $interactive { ["-it", "-e", "TERM"] } else { [] })
+    | append $entrypoint_args
     | append [$image, $nix_real, "develop"]
     | append $nix_args
 
