@@ -6,12 +6,11 @@
 # activates with its normal Bash dev shell.
 FROM debian:bookworm-slim
 
-# Git (for flake inputs / workflows inside shells) and CA certificates
-# (for HTTPS to substituters, registries, etc.).
+# CA certificates for HTTPS to substituters, registries, and tools. Other
+# command-line tools (including Git) come from the host-built tools flake.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        git \
     && rm -rf /var/lib/apt/lists/*
 
 # The launcher sets HOME to a writable, disposable bind mount and runs

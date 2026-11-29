@@ -24,6 +24,7 @@
 #   --environment <K=V>    extra container environment variable, repeatable
 #   --home-dir <path>      container path of the disposable HOME
 #                          (default: /home/nixdev)
+#   --tools-flake <path>   user tools flake; must expose packages.<system>.sandboxBase
 #   --config <path>        use an explicit config file (disables discovery)
 #   --no-config            ignore all config files
 #
@@ -34,18 +35,20 @@
 #   {
 #     image: "my/base:1"
 #     home-dir: "/home/nixdev"
+#     tools-flake: "~/.config/podman-nix-dev/tools"
 #     mounts: ["~/.pi:/home/nixdev/.pi", "/some/dir:/ro-view:ro"]
 #     env: { SOME_KEY: "value" }
 #   }
 #
 # Precedence: CLI flags > project config > user config > PODMAN_NIX_DEV_IMAGE
-# (image only) > built-in defaults. `mounts` lists are concatenated, `env`
-# records are merged (later source wins on key collision).
+# (image only) > built-in defaults. The shared tools flake is user-level only;
+# `mounts` lists are concatenated, `env` records are merged (later source wins).
 #
 # Usage (the `--` separates the launcher flags from `nix develop`'s args):
 #   nu podman-nix-dev.nu --                                  # default dev shell
 #   nu podman-nix-dev.nu -- .#myshell                        # named dev shell
 #   nu podman-nix-dev.nu --mount ~/.pi:/home/nixdev/.pi -- --command pi
+#   nu podman-nix-dev.nu --tools-flake ~/.config/podman-nix-dev/tools --
 #   nu podman-nix-dev.nu -- --command sh -c 'echo hi'        # non-interactive
 #
 # Everything after `--` is forwarded to `nix develop` unchanged. Podman is
@@ -100,13 +103,13 @@ def expand-host-path [p: string] {
 }
 
 # Validate one config file's content (any NUON value) and normalize it to
-# {image, home-dir, mounts, env}.
+# {image, home-dir, tools-flake, mounts, env}.
 def normalize-config [cfg: any, where: string] {
   if not (($cfg | describe) | str starts-with "record") {
     error make {msg: $"config file ($where) must contain a NUON record, got: ($cfg | describe)"}
   }
   for k in ($cfg | columns) {
-    if not (($k == "image") or ($k == "home-dir") or ($k == "mounts") or ($k == "env")) {
+    if not (($k == "image") or ($k == "home-dir") or ($k == "tools-flake") or ($k == "mounts") or ($k == "env")) {
       print -e $"warning: unknown key '($k)' in config file ($where); ignoring"
     }
   }
@@ -117,6 +120,10 @@ def normalize-config [cfg: any, where: string] {
   let home_dir = ($cfg."home-dir"? | default null)
   if $home_dir != null and ($home_dir | describe) != "string" {
     error make {msg: $"config file ($where): 'home-dir' must be a string"}
+  }
+  let tools_flake = ($cfg."tools-flake"? | default null)
+  if $tools_flake != null and ($tools_flake | describe) != "string" {
+    error make {msg: $"config file ($where): 'tools-flake' must be a string path"}
   }
   let mounts = ($cfg.mounts? | default [])
   if not (($mounts | describe) | str starts-with "list") {
@@ -134,15 +141,16 @@ def normalize-config [cfg: any, where: string] {
   {
     image: $image
     home-dir: $home_dir
+    tools-flake: $tools_flake
     mounts: $mounts
     env: $env_rec
   }
 }
 
-# Load and merge the discovered config files. Returns a normalized record
-# {image, home-dir, mounts, env} with image/home-dir possibly null.
+# Load and merge the discovered config files. Returns normalized settings,
+# with image, home-dir, and tools-flake possibly null.
 def load-configs [explicit?: string, no_config?: bool] {
-  let empty = {image: null, home-dir: null, mounts: [], env: {}}
+  let empty = {image: null, home-dir: null, tools-flake: null, mounts: [], env: {}}
   let no_config = ($no_config | default false)
   if $no_config {
     $empty
@@ -169,10 +177,15 @@ def load-configs [explicit?: string, no_config?: bool] {
       print -e $"using project config: ($proj_path)"
       normalize-config $c $proj_path
     } else { $empty })
+    if $proj_cfg."tools-flake"? != null {
+      print -e $"warning: 'tools-flake' is user-level only; ignoring it in project config ($proj_path)"
+    }
 
     {
       image: ($proj_cfg.image? | default $user_cfg.image?)
       home-dir: ($proj_cfg."home-dir"? | default $user_cfg."home-dir"?)
+      # Shared tools must not vary according to the checked-out project.
+      tools-flake: ($user_cfg."tools-flake"? | default null)
       mounts: ($user_cfg.mounts? | append $proj_cfg.mounts?)
       env: ($user_cfg.env? | merge $proj_cfg.env?)
     }
@@ -187,6 +200,7 @@ def main [
   --mount: string,
   --environment: string,
   --home-dir: string,
+  --tools-flake: string,
   --config: string,
   --no-config,
   ...nix_args: any
@@ -221,6 +235,20 @@ def main [
   }
   if not ($home_dir | str starts-with "/") {
     print -e $"error: --home-dir / 'home-dir' must be an absolute container path, got: ($home_dir)"
+    exit 2
+  }
+
+  # The shared tools flake is user-level; project config cannot replace it.
+  let tools_flake_flag = ($tools_flake | default "") | str trim
+  let tools_flake_cfg = $cfg."tools-flake"? | default null
+  let tools_flake = if $tools_flake_flag != "" {
+    $tools_flake_flag
+  } else {
+    $tools_flake_cfg
+  }
+  let tools_flake = if $tools_flake == null { null } else { $tools_flake | path expand }
+  if $tools_flake != null and not ($tools_flake | path exists) {
+    print -e $"error: tools flake path does not exist: ($tools_flake)"
     exit 2
   }
 
@@ -275,6 +303,55 @@ def main [
   }
 
   # ---------------------------------------------------------------------
+  # Build the user tools flake on the host. The stable out-link is a GC root;
+  # repeated builds reuse the realized output when the flake is unchanged.
+  # ---------------------------------------------------------------------
+  let sandbox_base_bin = if $tools_flake == null {
+    null
+  } else {
+    let cache_home = ($env.XDG_CACHE_HOME? | default ($nu.home-dir | path join ".cache")) | path expand
+    let flake_key = $tools_flake | hash sha256
+    let out_link = ($cache_home | path join "podman-nix-dev" | path join $"sandboxBase-($flake_key)")
+    mkdir ($out_link | path dirname)
+    let build_args = [
+      "build"
+      "--extra-experimental-features"
+      "nix-command flakes"
+      "--quiet"
+      "--out-link"
+      $out_link
+      $"($tools_flake)#sandboxBase"
+    ]
+    let build = (with-env {NIX_REMOTE: "daemon"} {
+      ^$nix_real ...$build_args | complete
+    })
+    if $build.exit_code != 0 {
+      if $build.stdout != "" { print -e $build.stdout }
+      if $build.stderr != "" { print -e $build.stderr }
+      print -e $"error: failed to build sandboxBase from tools flake ($tools_flake)"
+      exit $build.exit_code
+    }
+    if $build.stderr != "" { print -e $build.stderr }
+    let resolved_link = (^readlink -f $out_link | complete)
+    if $resolved_link.exit_code != 0 {
+      print -e $"error: could not resolve tools flake output link: ($out_link)"
+      if $resolved_link.stderr != "" { print -e $resolved_link.stderr }
+      exit 2
+    }
+    let output = $resolved_link.stdout | str trim
+    if not ($output | str starts-with "/nix/store/") {
+      print -e $"error: tools flake output did not resolve into /nix/store: ($output)"
+      exit 2
+    }
+    let bin = ($output | path join "bin")
+    if ($bin | path type) != "dir" {
+      print -e $"error: tools flake output ($output) has no bin/ directory; expected packages.<system>.sandboxBase to expose tools in bin/"
+      exit 2
+    }
+    $bin
+  }
+
+  # ---------------------------------------------------------------------
   # Writable, disposable HOME (fresh host temp dir, removed after the run)
   # ---------------------------------------------------------------------
   let home_host = (^mktemp -d | str trim)
@@ -283,6 +360,11 @@ def main [
   # Podman argument list (no shell string interpolation, no wrapper)
   # ---------------------------------------------------------------------
   let nix_bin_dir = $nix_real | path dirname
+  let path_value = if $sandbox_base_bin == null {
+    $"($nix_bin_dir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  } else {
+    $"($nix_bin_dir):($sandbox_base_bin):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  }
   let interactive = is-terminal
 
   let mount_args = $mounts | each { |m|
@@ -312,7 +394,7 @@ def main [
       "--env=NIX_REMOTE=daemon"
       "--env=NIX_EXTRA_EXPERIMENTAL_FEATURES=nix-command flakes"
       $"--env=HOME=($home_dir)"
-      $"--env=PATH=($nix_bin_dir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      $"--env=PATH=($path_value)"
     ]
 
   # -it only when actually attached to a terminal; non-interactive runs must

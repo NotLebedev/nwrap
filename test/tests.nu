@@ -212,12 +212,11 @@ def test-10-image-name-overridable [] {
     print $"SKIP: raw image ($raw) not present and not pulled"
     return "skip"
   }
-  # The raw base image has no git, while the built test image does: the
-  # differing answer proves PODMAN_NIX_DEV_IMAGE selected the other image.
-  let in_built = run-launcher [] ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo yes || echo no']
+  # The built image installs CA certificates; the raw Debian image does not.
+  let in_built = run-launcher [] ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no']
   assert str contains $in_built.stdout "yes"
   let in_raw = (with-env {PODMAN_NIX_DEV_IMAGE: "debian:bookworm-slim"} {
-    run-launcher [] ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo yes || echo no']
+    run-launcher [] ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no']
   })
   assert str contains $in_raw.stdout "no"
   "pass"
@@ -267,11 +266,13 @@ def test-12-config-discovery-and-merge [] {
   mkdir $user_dir
   '{
     image: "user-image"
+    tools-flake: "/user/tools"
     mounts: ["/u:/u:ro"]
     env: { U: "u", BOTH: "user" }
   }' | save ($user_dir | path join "config.nuon")
   '{
     image: "proj-image"
+    tools-flake: "/project/tools"
     mounts: ["/p:/p:rw"]
     env: { BOTH: "proj", P: "p" }
   }' | save ($d | path join ".podman-nix-dev.nuon")
@@ -284,6 +285,7 @@ def test-12-config-discovery-and-merge [] {
   let cfg = ($out.stdout | from nuon)
   # project wins for image/env keys; mounts concatenate (user then project)
   assert equal $cfg.image "proj-image"
+  assert equal $cfg."tools-flake" "/user/tools"
   assert equal $cfg.mounts ["/u:/u:ro", "/p:/p:rw"]
   assert equal $cfg.env.BOTH "proj"
   assert equal $cfg.env.U "u"
@@ -362,33 +364,99 @@ def test-16-image-flag-overrides-config [] {
   if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
   let d = (^mktemp -d | str trim)
   let cfg_path = ($d | path join "cfg.nuon")
-  # Config asks for the built image (has git); the flag must win (raw image: no git).
+  # The built image has CA certificates; the untouched Debian image does not.
   {image: "podman-nix-dev"} | to nuon | save $cfg_path
   let out = (run-launcher ["--config", $cfg_path, "--image", $raw]
-    ["--command", "sh", "-c", 'command -v git >/dev/null 2>&1 && echo has-git || echo no-git'])
+    ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo has-ca || echo no-ca'])
   rm -rf $d
   assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
-  assert str contains $out.stdout "no-git"
+  assert str contains $out.stdout "no-ca"
   "pass"
 }
 
-def test-17-no-config-ignores-project-config [] {
+def test-17-tools-flake-adds-sandbox-base-tools [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
-  let cfg = ($fixture | path join ".podman-nix-dev.nuon")
-  ^rm -f $cfg | complete | ignore
-  try {
-    {env: {FROM_CONFIG: "should-not-appear"}} | to nuon | save $cfg
-    let out = (run-launcher ["--no-config"]
-      ["--command", "sh", "-c", 'test -z "$FROM_CONFIG" && echo env-absent || echo env-leaked'])
-    assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
-    assert str contains $out.stdout "env-absent"
-  } finally {
-    ^rm -f $cfg | complete | ignore
+
+  let cache = (^mktemp -d | str trim)
+  let workspace = ($cache | path join "project")
+  mkdir $workspace
+  for file in ["flake.nix", "flake.lock"] {
+    open --raw ($fixture | path join $file) | save ($workspace | path join $file)
   }
+  let config_dir = ($cache | path join "podman-nix-dev")
+  let user_config = ($config_dir | path join "config.nuon")
+  let project_config = ($workspace | path join ".podman-nix-dev.nuon")
+  let invalid_flake = ($cache | path join "invalid-tools-flake")
+  let flake_key = $fixture | hash sha256
+  let linked_output = ($config_dir | path join $"sandboxBase-($flake_key)")
+  mkdir $config_dir
+  mkdir $invalid_flake
+  try {
+    {"tools-flake": $fixture} | to nuon | save $user_config
+    {"tools-flake": $invalid_flake} | to nuon | save $project_config
+    let first = (with-env {XDG_CACHE_HOME: $cache, XDG_CONFIG_HOME: $cache} {
+      run-launcher [] ["--command", "sh", "-c", "command -v hello && hello"] $workspace
+    })
+    let first_path = (^readlink -f $linked_output | str trim)
+
+    # CLI must override a bad user setting; project setting stays ignored.
+    {"tools-flake": $invalid_flake} | to nuon | save -f $user_config
+    let second = (with-env {XDG_CACHE_HOME: $cache, XDG_CONFIG_HOME: $cache} {
+      run-launcher ["--tools-flake", $fixture] ["--command", "sh", "-c", "command -v hello && hello"] $workspace
+    })
+    let second_path = (^readlink -f $linked_output | str trim)
+    let link_exists = ($linked_output | path exists)
+
+    assert ($first.exit_code == 0) $"user-config tools flake run failed: ($first.stderr)"
+    assert ($second.exit_code == 0) $"CLI tools flake override failed: ($second.stderr)"
+    assert str contains $first.stdout "/nix/store/"
+    assert str contains $first.stdout "Hello, world!"
+    assert equal $first_path $second_path
+    assert $link_exists "tools output should be retained through a cache out-link"
+  } finally {
+    rm -rf $cache
+  }
+  "pass"
+}
+
+def test-18-no-config-ignores-project-config [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let xdg = (^mktemp -d | str trim)
+  let workspace = ($xdg | path join "project")
+  let project_config = ($workspace | path join ".podman-nix-dev.nuon")
+  let user_dir = ($xdg | path join "podman-nix-dev")
+  mkdir $workspace
+  mkdir $user_dir
+  for file in ["flake.nix", "flake.lock"] {
+    open --raw ($fixture | path join $file) | save ($workspace | path join $file)
+  }
+  try {
+    {env: {FROM_CONFIG: "should-not-appear"}} | to nuon | save $project_config
+    {"tools-flake": $fixture} | to nuon | save ($user_dir | path join "config.nuon")
+    let out = (with-env {XDG_CONFIG_HOME: $xdg} {
+      run-launcher ["--no-config"] ["--command", "sh", "-c", 'test -z "$FROM_CONFIG" && ! command -v hello >/dev/null 2>&1 && echo config-absent || echo config-leaked'] $workspace
+    })
+    assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
+    assert str contains $out.stdout "config-absent"
+  } finally {
+    rm -rf $xdg
+  }
+  "pass"
+}
+
+def test-19-missing-tools-flake-is-rejected [] {
+  let missing = "/definitely-not-a-podman-nix-dev-tools-flake"
+  let out = run-launcher ["--tools-flake", $missing] ["--command", "true"]
+  assert equal $out.exit_code 2
+  assert str contains $out.stderr "tools flake path does not exist"
   "pass"
 }
 
@@ -413,7 +481,9 @@ def main [] {
     {name: "14 config file mounts and env",         run: {|| test-14-config-file-mounts-and-env}}
     {name: "15 --environment + ro mount",           run: {|| test-15-environment-flag-and-ro-mount}}
     {name: "16 --image flag overrides config",      run: {|| test-16-image-flag-overrides-config}}
-    {name: "17 --no-config ignores config",         run: {|| test-17-no-config-ignores-project-config}}
+    {name: "17 tools flake provides base tools",   run: {|| test-17-tools-flake-adds-sandbox-base-tools}}
+    {name: "18 --no-config ignores config",        run: {|| test-18-no-config-ignores-project-config}}
+    {name: "19 missing tools flake is rejected",   run: {|| test-19-missing-tools-flake-is-rejected}}
   ]
 
   let results = $tests | each { |t|

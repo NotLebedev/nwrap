@@ -19,5 +19,12 @@
         default = makeShell "default" nixpkgs.legacyPackages.${system};
         named = makeShell "named" nixpkgs.legacyPackages.${system};
       };
+      packages.${system}.sandboxBase =
+        let pkgs = nixpkgs.legacyPackages.${system};
+        in pkgs.buildEnv {
+          name = "podman-nix-dev-sandbox-base";
+          paths = [ pkgs.hello ];
+          pathsToLink = [ "/bin" ];
+        };
     };
 }
