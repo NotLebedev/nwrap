@@ -11,7 +11,7 @@ network namespace are the container's.
 | File                 | Purpose                                                        |
 |----------------------|----------------------------------------------------------------|
 | `podman-nix-dev.nu`  | The launcher (Nushell).                                        |
-| `Containerfile`      | Minimal generic base image: `debian:bookworm-slim` + CA certificates. No Nix or Git; tools come from the host-built tools flake or project dev shell. |
+| `Containerfile`      | Minimal generic base image: `alpine:3.22`. No Nix or Git; the base supplies CA certificates and minimal system utilities, while tools come from the host-built tools flake or project dev shell. |
 | `test/`              | Standalone test suite (`nu test/tests.nu`) + fixture flake in `test/fixtures/`. |
 
 ## How it works
@@ -43,6 +43,8 @@ network namespace are the container's.
   project-specific tools as usual.
 - `-it` is added **only** when the launcher's stdin is a terminal; non-
   interactive runs never get a forced TTY.
+- The base image is `alpine:3.22`; it provides a writable `/tmp`, CA
+  certificates, and minimal BusyBox utilities without installing extra packages.
 - The launcher's exit status is the exit status of `nix develop`.
 - No sudo, no privileged mode, no host relabeling, no `trusted-users` changes.
   (An untrusted daemon client is fine: `nix store info` shows `Trusted: 0`

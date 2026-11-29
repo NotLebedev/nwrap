@@ -212,7 +212,7 @@ def test-10-image-name-overridable [] {
     print $"SKIP: raw image ($raw) not present and not pulled"
     return "skip"
   }
-  # The built image installs CA certificates; the raw Debian image does not.
+  # Alpine ships a CA bundle; the raw Debian slim image does not.
   let in_built = run-launcher [] ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo yes || echo no']
   assert str contains $in_built.stdout "yes"
   let in_raw = (with-env {PODMAN_NIX_DEV_IMAGE: "debian:bookworm-slim"} {
@@ -364,7 +364,7 @@ def test-16-image-flag-overrides-config [] {
   if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
   let d = (^mktemp -d | str trim)
   let cfg_path = ($d | path join "cfg.nuon")
-  # The built image has CA certificates; the untouched Debian image does not.
+  # Alpine has CA certificates; the untouched Debian slim image does not.
   {image: "podman-nix-dev"} | to nuon | save $cfg_path
   let out = (run-launcher ["--config", $cfg_path, "--image", $raw]
     ["--command", "sh", "-c", 'test -s /etc/ssl/certs/ca-certificates.crt && echo has-ca || echo no-ca'])
