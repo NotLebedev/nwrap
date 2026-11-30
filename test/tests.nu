@@ -349,12 +349,12 @@ def test-16-base-environment-cannot-be-overridden [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let env_record = {TMPDIR: "/tmp", SSL_CERT_FILE: "/tmp/invalid-ca", NIX_SSL_CERT_FILE: "/tmp/invalid-ca", NODE_EXTRA_CA_CERTS: "/tmp/invalid-ca"} | to nuon
+  let env_record = {TMPDIR: "/not-tmp", SSL_CERT_FILE: "/tmp/invalid-ca", NIX_SSL_CERT_FILE: "/tmp/invalid-ca", NODE_EXTRA_CA_CERTS: "/tmp/invalid-ca"} | to nuon
   let out = (run-launcher ["--environment", $env_record]
-    ["--command", "sh", "-c", 'set -e; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; case "$TMPDIR" in "$HOME"/*) ;; *) exit 11 ;; esac; case "$SSL_CERT_FILE" in /nix/store/*) ;; *) exit 12 ;; esac; echo fixed-base-env'])
+    ["--command", "sh", "-c", 'set -e; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; case "$TMPDIR" in /tmp/*) ;; *) exit 11 ;; esac; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; case "$SSL_CERT_FILE" in /nix/store/*) ;; *) exit 12 ;; esac; echo fixed-base-env'])
   assert ($out.exit_code == 0) $"base environment failed: ($out.stderr)"
   assert str contains $out.stdout "fixed-base-env"
-  assert str contains $out.stdout "tmpdir=/home/nixdev/"
+  assert str contains $out.stdout "tmpdir=/tmp/"
   assert str contains $out.stdout "cert=/nix/store/"
   "pass"
 }
@@ -365,11 +365,11 @@ def test-17-base-profile-provides-scratch-runtime [] {
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   let out_link = ($nu.home-dir | path join ".cache" | path join "podman-nix-dev" | path join "sandboxBase")
-  let probe = 'set -e; command -v git; command -v pi; pi --version; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -w /tmp; case "$TMPDIR" in "$HOME"/*) ;; *) exit 11 ;; esac; echo scratch-runtime=ok'
+  let probe = 'set -e; command -v git; command -v pi; pi --version; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; case "$TMPDIR" in /tmp/*) ;; *) exit 11 ;; esac; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -w /tmp; echo scratch-runtime=ok'
   let out = run-launcher ["--no-config"] ["--command", "sh", "-c", $probe]
   assert ($out.exit_code == 0) $"fixed base profile failed: ($out.stderr)"
   assert str contains $out.stdout "scratch-runtime=ok"
-  assert str contains $out.stdout "tmpdir=/home/nixdev/"
+  assert str contains $out.stdout "tmpdir=/tmp/"
   assert str contains $out.stdout "cert=/nix/store/"
   assert (($out_link | path exists)) "base profile should be retained by its fixed cache out-link"
   "pass"
@@ -414,6 +414,34 @@ def test-19-config-cannot-override-base-settings [] {
   "pass"
 }
 
+def test-20-build-sandbox-helper [] {
+  let gate = integration-gate
+  if $gate != null { print $"SKIP: ($gate)"; return "skip" }
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  let out_link = ($d | path join "sandboxBase")
+  let build = (with-env {NIX_REMOTE: "daemon"} {
+    ^nix build --extra-experimental-features "nix-command flakes" --quiet --out-link $out_link $"($fixture)#sandboxBase" | complete
+  })
+  if $build.exit_code != 0 {
+    rm -rf $d
+    error make {msg: $"buildSandbox fixture failed: ($build.stderr)"}
+  }
+  let profile = ^readlink -f $out_link | str trim
+  assert (($profile | path join "bin" | path join "hello") | path exists) "buildSandbox should add caller packages"
+  assert (($profile | path join "etc" | path join "ssl" | path join "certs") | path exists) "buildSandbox should expose CA certificates"
+  let enter = $profile | path join "enter"
+  let probe = 'set -e; test "$TMPDIR" = /tmp; test "$FIXTURE_BASE_ENV" = from-build-sandbox; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; echo build-sandbox-env=ok'
+  let out = (with-env {TMPDIR: "/not-tmp", SSL_CERT_FILE: "/tmp/invalid-ca", FIXTURE_BASE_ENV: "overridden"} {
+    ^$enter /bin/sh -c $probe | complete
+  })
+  rm -rf $d
+  assert equal $out.exit_code 0 $"buildSandbox entrypoint failed: ($out.stderr)"
+  assert str contains $out.stdout "build-sandbox-env=ok"
+
+  "pass"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -438,6 +466,7 @@ def main [] {
     {name: "17 base profile provides runtime",     run: {|| test-17-base-profile-provides-scratch-runtime}}
     {name: "18 --no-config ignores config",        run: {|| test-18-no-config-ignores-project-config}}
     {name: "19 config cannot override base",       run: {|| test-19-config-cannot-override-base-settings}}
+    {name: "20 buildSandbox helper",                run: {|| test-20-build-sandbox-helper}}
   ]
 
   let results = $tests | each { |t|

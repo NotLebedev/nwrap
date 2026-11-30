@@ -14,7 +14,7 @@
 #   * The current directory is bind-mounted read-write at /workspace and used
 #     as the working directory.
 #   * A fresh temporary directory on the host is bind-mounted as a writable,
-#     disposable HOME inside the container; TMPDIR uses this directory too.
+#     disposable HOME; Podman provides a separate writable /tmp tmpfs.
 #
 # Options:
 #   --mount <spec-or-list> extra bind mount(s); a list is passed as NUON text.
@@ -33,9 +33,10 @@
 #   nu podman-nix-dev.nu --mount ~/.pi:/home/nixdev/.pi -- --command pi
 #   nu podman-nix-dev.nu -- --command sh -c 'echo hi'        # non-interactive
 #
-# Everything after `--` is forwarded to `nix develop` unchanged. Podman is
-# invoked directly with an argument list (no Bash wrapper). The launcher's
-# exit status is the exit status of `nix develop`. No sudo, no privileged
+# Everything after `--` is forwarded to `nix develop` unchanged. The entrypoint
+# runs once before it; project shell hooks may change the environment afterward.
+# Podman is invoked directly with an argument list (no Bash wrapper). The
+# launcher's exit status is the exit status of `nix develop`. No sudo, no privileged
 # mode, no host relabeling, no trusted-users changes.
 
 # ---------------------------------------------------------------------------
@@ -276,7 +277,7 @@ def main [
     ]
 
   # -it only when actually attached to a terminal; non-interactive runs must
-  # not get a forced TTY. Forward caller arguments to `nix develop` unchanged.
+  # not get a forced TTY. The helper runs once as the container entrypoint.
   # The TTY flags must come before the image name: everything after the image
   # is the container command.
   let podman_args = $podman_args

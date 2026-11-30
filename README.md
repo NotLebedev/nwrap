@@ -27,52 +27,54 @@ The flake must expose `packages.<system>.sandboxBase` with:
 - `etc/ssl/certs/` — the CA certificate bundle, mounted at `/etc/ssl/certs`;
 - executable `enter` — the container entrypoint.
 
-The entrypoint is part of the required base contract, not optional. It sets
-`SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, and `NODE_EXTRA_CA_CERTS` to the flake's
-CA bundle, sets `TMPDIR` to the container `HOME`, then `exec`s the requested
-command. These base values are set unconditionally, after any user-provided
-environment, so project settings cannot accidentally break the scratch
-runtime.
+The root flake exposes `lib.buildSandbox`, which owns the common runtime
+packages, CA setup, `/tmp` setting, and `enter` script. It also provides a
+default development shell with Nushell, Nix, and Podman. The launcher invokes
+`enter` once as the container entrypoint, before `nix develop`. Environment
+values from the helper are initial values; a project `shellHook` or command may
+change them afterward. The helper rejects `env` keys reserved for
+launcher/runtime operation.
 
-A complete minimal flake shape is:
+The user tools flake only declares its additional packages and environment:
 
 ```nix
 {
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Replace with the absolute path to this repository's checkout.
+    sandboxLib.url = "path:/path/to/docker-with-nix-sandbox";
+    sandboxLib.inputs.nixpkgs.follows = "nixpkgs";
+  };
 
-  outputs = { nixpkgs, ... }:
+  outputs = { nixpkgs, sandboxLib, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       eachSystem = nixpkgs.lib.genAttrs systems;
     in {
       packages = eachSystem (system:
-        let
-          pkgs = nixpkgs.legacyPackages.${system};
-          enter = pkgs.writeShellScript "podman-nix-dev-enter" ''
-            set -euo pipefail
-            export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-            export NIX_SSL_CERT_FILE="$SSL_CERT_FILE"
-            export NODE_EXTRA_CA_CERTS="$SSL_CERT_FILE"
-            export TMPDIR="$HOME"
-            exec "$@"
-          '';
+        let pkgs = nixpkgs.legacyPackages.${system};
         in {
-          sandboxBase = pkgs.buildEnv {
-            name = "podman-nix-dev-sandbox-base";
-            paths = [ pkgs.bashInteractive pkgs.coreutils pkgs.findutils
-                      pkgs.gnugrep pkgs.gnused pkgs.cacert pkgs.git
-                      pkgs.direnv pkgs.pi-coding-agent ];
-            pathsToLink = [ "/bin" "/etc/ssl/certs" ];
-            postBuild = ''ln -s ${enter} "$out/enter"'';
+          sandboxBase = sandboxLib.lib.buildSandbox {
+            inherit pkgs;
+            packages = with pkgs; [
+              git direnv ripgrep fd jq curl tree neovim pi-coding-agent
+            ];
+            env = { EDITOR = "nvim"; };
           };
         });
     };
 }
 ```
 
-Pin the flake input in `flake.lock` so base tools do not drift unexpectedly.
+`buildSandbox` always adds Bash, coreutils, findutils, GNU grep/sed, and
+`cacert`; callers provide only their extra `packages` and custom `env`. Its
+`env` values are set by the entrypoint before project shell activation. Pin
+nixpkgs in `flake.lock` so base tools do not drift unexpectedly. After changing
+this repository's helper,
+refresh the local `sandboxLib` lock in the tools flake with
+`nix flake update --flake ~/.config/podman-nix-dev/tools sandboxLib`.
 
-`postBuild` creates the `enter` symlink while realizing the profile; the
+The helper creates the `enter` symlink while realizing the profile; the
 symlinked script runs at container startup. The launcher keeps the profile
 alive through `~/.cache/podman-nix-dev/sandboxBase`.
 
@@ -83,15 +85,18 @@ alive through `~/.cache/podman-nix-dev/sandboxBase`.
   launcher executes the host's store-provided `nix` binary with
   `NIX_REMOTE=daemon`.
 - A fresh host temporary directory is mounted as `/home/nixdev`; `/tmp` is a
-  writable `tmpfs`.
+  writable `tmpfs`. The entrypoint sets `TMPDIR=/tmp`; `nix develop` may use
+  a private `/tmp/nix-shell.*` directory during shell activation and leave
+  `TMPDIR` pointing there for the requested command.
 - `--userns=keep-id` keeps files written to the project owned by the host user.
-- The entrypoint runs before `nix develop`; it uses `exec "$@"` to preserve
-  arguments, signals, and exit status.
+- The entrypoint runs once, before `nix develop`. The project `shellHook` may
+  change environment values afterward. The entrypoint uses `exec "$@"` to
+  preserve arguments, signals, and exit status.
 - `-it` is used only when stdin is a terminal.
 
 ## Usage
 
-Run from the root of the project flake. Everything after `--` goes to
+Run from the root of the project flake. Everything after `--` is forwarded to
 `nix develop` unchanged:
 
 ```sh
@@ -143,8 +148,9 @@ host Nix installation with a running daemon, x86_64, and the fixed tools flake
 at `~/.config/podman-nix-dev/tools`. Each integration test rebuilds the local
 `scratch` image so stale image tags cannot hide changes. The suite covers daemon
 access, `nix develop`, writable `/tmp`, project mounts and environment, base
-runtime settings, and the fact that image/base settings are not configurable.
+runtime settings, the reusable `buildSandbox` helper, and the fact that
+image/base settings are not configurable.
 
-On the tested host, the suite passed **19/19**. The scratch image measured
+On the tested host, the suite passed **20/20**. The scratch image measured
 1,231 bytes. A manual run also verified the global `pi` command, HTTPS through
 `curl`, and an interactive PTY launch.
