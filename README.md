@@ -1,9 +1,10 @@
 # podman-nix-dev
 
-A Nushell launcher that runs `nix develop` for the current project inside a
-small, disposable rootless Podman container. The container shares the host Nix
-store and daemon; a single fixed tools flake supplies its shell, utilities,
-certificates, and entrypoint.
+A Nushell launcher for running commands inside a small, disposable, rootless
+Podman container. The container shares the host Nix store and daemon. A fixed
+user tools flake provides its runtime, tools, certificates, and default
+interactive shell. Project dev shells are opt-in: run `nix develop` explicitly
+inside the container when you want one.
 
 ## Fixed base
 
@@ -14,7 +15,7 @@ podman build -t podman-nix-dev .
 ```
 
 The image is always `podman-nix-dev` and is intentionally `FROM scratch`. The
-launcher always builds this flake on the host:
+launcher always builds this host flake:
 
 ```text
 ~/.config/podman-nix-dev/tools#sandboxBase
@@ -24,18 +25,18 @@ There are no image, base-flake, home-directory, or base-environment overrides.
 The flake must expose `packages.<system>.sandboxBase` with:
 
 - `bin/` — tools added to `PATH` and mounted at `/bin` and `/usr/bin`;
-- `etc/ssl/certs/` — the CA certificate bundle, mounted at `/etc/ssl/certs`;
-- executable `enter` — the container entrypoint.
+- `etc/ssl/certs/` — the CA certificates, mounted at `/etc/ssl/certs`;
+- executable `enter` — the container entrypoint;
+- executable `shell` — the selected interactive shell, used if no command is given.
 
-The root flake exposes `lib.buildSandbox`, which owns the common runtime
-packages, CA setup, `/tmp` setting, and `enter` script. It also provides a
-default development shell with Nushell, Nix, and Podman. The launcher invokes
-`enter` once as the container entrypoint, before `nix develop`. Environment
-values from the helper are initial values; a project `shellHook` or command may
-change them afterward. The helper rejects `env` keys reserved for
-launcher/runtime operation.
+The repository root flake exposes `lib.buildSandbox` for creating this profile,
+and a default development shell with Nushell, Nix, and Podman. The helper owns
+the common runtime packages, CA setup, entrypoint, and shell link. Its
+`interactiveShell` option accepts a Nix package and defaults to
+`pkgs.bashInteractive`. The selected executable is linked as `$out/shell`.
 
-The user tools flake only declares its additional packages and environment:
+The user tools flake only declares its additional packages, environment, and
+optional shell selection:
 
 ```nix
 {
@@ -56,6 +57,7 @@ The user tools flake only declares its additional packages and environment:
         in {
           sandboxBase = sandboxLib.lib.buildSandbox {
             inherit pkgs;
+            interactiveShell = pkgs.zsh; # optional; defaults to Bash
             packages = with pkgs; [
               git direnv ripgrep fd jq curl tree neovim pi-coding-agent
             ];
@@ -67,50 +69,55 @@ The user tools flake only declares its additional packages and environment:
 ```
 
 `buildSandbox` always adds Bash, coreutils, findutils, GNU grep/sed, and
-`cacert`; callers provide only their extra `packages` and custom `env`. Its
-`env` values are set by the entrypoint before project shell activation. Pin
-nixpkgs in `flake.lock` so base tools do not drift unexpectedly. After changing
-this repository's helper,
-refresh the local `sandboxLib` lock in the tools flake with
-`nix flake update --flake ~/.config/podman-nix-dev/tools sandboxLib`.
+`cacert`; callers provide only extra `packages`, optional `interactiveShell`,
+and custom `env`. Entrypoint environment values initialize the command; a
+command or shell startup file may change them. Pin nixpkgs in `flake.lock` so
+tools do not drift unexpectedly. After changing this repository's helper,
+refresh the local `sandboxLib` input in the tools flake:
 
-The helper creates the `enter` symlink while realizing the profile; the
-symlinked script runs at container startup. The launcher keeps the profile
-alive through `~/.cache/podman-nix-dev/sandboxBase`.
+```sh
+cd ~/.config/podman-nix-dev/tools && nix flake update sandboxLib
+```
+
+The launcher retains the built profile through
+`~/.cache/podman-nix-dev/sandboxBase`.
 
 ## Runtime
 
-- The current project is mounted read-write at `/workspace`.
+- The current directory is mounted read-write at `/workspace` and used as the
+  working directory.
 - `/nix/store` and `/nix/var/nix/daemon-socket` are mounted read-only. The
-  launcher executes the host's store-provided `nix` binary with
-  `NIX_REMOTE=daemon`.
+  host's store-provided `nix` binary is on `PATH` for commands that explicitly
+  invoke it, with `NIX_REMOTE=daemon`.
 - A fresh host temporary directory is mounted as `/home/nixdev`; `/tmp` is a
-  writable `tmpfs`. The entrypoint sets `TMPDIR=/tmp`; `nix develop` may use
-  a private `/tmp/nix-shell.*` directory during shell activation and leave
-  `TMPDIR` pointing there for the requested command.
+  writable `tmpfs`. The entrypoint sets `TMPDIR=/tmp` before starting the
+  command.
 - `--userns=keep-id` keeps files written to the project owned by the host user.
-- The entrypoint runs once, before `nix develop`. The project `shellHook` may
-  change environment values afterward. The entrypoint uses `exec "$@"` to
-  preserve arguments, signals, and exit status.
-- `-it` is used only when stdin is a terminal.
+- The entrypoint runs once, then `exec`s the requested command (or selected
+  shell) to preserve arguments, signals, and exit status.
+- `-it` is used only when both stdin and stdout are terminals.
 
 ## Usage
 
-Run from the root of the project flake. Everything after `--` is forwarded to
-`nix develop` unchanged:
+Run from the project directory you want mounted at `/workspace`. Everything
+after `--` is executed directly in the container; with no command, the
+interactive shell selected by the base flake is started:
 
 ```sh
-# Default or named shell
+# Open the configured interactive shell
 nu podman-nix-dev.nu --
-nu podman-nix-dev.nu -- .#myshell
 
-# Non-interactive commands
-nu podman-nix-dev.nu -- --command nix store info
-nu podman-nix-dev.nu -- --command sh -c 'echo "args with spaces survive"'
+# Run commands directly, preserving arguments
+nu podman-nix-dev.nu -- git status
+nu podman-nix-dev.nu -- sh -c 'echo "args with spaces survive"'
+nu podman-nix-dev.nu -- pi --version
+
+# Opt into this project's devShell explicitly
+nu podman-nix-dev.nu -- nix develop --command sh -c 'echo in devShell'
 
 # Project-specific mounts and environment values
 nu podman-nix-dev.nu --mount '["~/.pi:/home/nixdev/.pi" "/tmp/cache:/cache:ro"]' \
-  --environment '{EDITOR: "vim"}' -- --command env
+  --environment '{EDITOR: "vim"}' -- env
 ```
 
 Launcher options are limited to project-specific settings:
@@ -147,10 +154,6 @@ Unit tests always run. Integration tests require rootless Podman, a store-based
 host Nix installation with a running daemon, x86_64, and the fixed tools flake
 at `~/.config/podman-nix-dev/tools`. Each integration test rebuilds the local
 `scratch` image so stale image tags cannot hide changes. The suite covers daemon
-access, `nix develop`, writable `/tmp`, project mounts and environment, base
-runtime settings, the reusable `buildSandbox` helper, and the fact that
-image/base settings are not configurable.
-
-On the tested host, the suite passed **20/20**. The scratch image measured
-1,231 bytes. A manual run also verified the global `pi` command, HTTPS through
-`curl`, and an interactive PTY launch.
+access, direct command execution, the selected shell, writable `/tmp`, project
+mounts and environment, base runtime settings, the reusable `buildSandbox`
+helper, and the fact that image/base settings are not configurable.

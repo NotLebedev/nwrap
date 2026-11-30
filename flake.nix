@@ -22,6 +22,7 @@
         in
         {
           default = pkgs.mkShell {
+            packages = with pkgs; [ nushell nix podman ];
           };
         }
       );

@@ -33,10 +33,9 @@ def have [tool: string] {
   (which $tool | length) > 0
 }
 
-# Run the launcher in a child `nu` process with a NON-TTY stdin (so the
-# launcher takes its non-interactive path and never forces a TTY), with the
-# CWD set to $cwd (the fixture flake by default). $largs are launcher flags
-# (before `--`), $args are the `nix develop` arguments (after `--`).
+# Run the launcher in a child `nu` process with a NON-TTY stdin (so it never
+# forces a TTY), with the CWD set to $cwd (the fixture flake by default).
+# $largs are launcher flags (before `--`); $args are the container command.
 # Returns the `complete` record: {exit_code, stdout, stderr}.
 def run-launcher [largs: list, args: list, cwd?: string] {
   let l = $largs | each { |x| $x | into string }
@@ -119,7 +118,7 @@ def test-03-image-environment-cannot-override-base [] {
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   let out = (with-env {PODMAN_NIX_DEV_IMAGE: "alpine:3.22"} {
-    run-launcher [] ["--command", "sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
+    run-launcher [] ["sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
   })
   assert ($out.exit_code == 0) $"fixed scratch image failed: ($out.stderr)"
   assert str contains $out.stdout "scratch"
@@ -131,7 +130,7 @@ def test-04-store-info-reaches-daemon [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [] ["--command", "nix", "store", "info"]
+  let out = run-launcher [] ["nix", "store", "info"]
   assert ($out.exit_code == 0) $"nix store info failed in container: ($out.stderr)"
   # `nix store info` writes its report to stderr.
   assert str contains $out.stderr "Store URL: daemon"
@@ -140,27 +139,27 @@ def test-04-store-info-reaches-daemon [] {
   "pass"
 }
 
-def test-05-default-dev-shell-activates [] {
+def test-05-selected-shell-is-in-profile [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
-  let img = ensure-image
-  if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher ["--no-config"] ["--command", "sh", "-c", 'printf "shell=%s cwd=%s uid=%s" "$FIXTURE_SHELL" "$(pwd)" "$(id -u)"; test -w /tmp; test "$(stat -f -c %T /tmp)" = tmpfs; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"']
-  assert ($out.exit_code == 0) $"nix develop failed: ($out.stderr)"
-  let line = ($out.stdout | lines | where $it =~ "^shell=" | first)
-  assert ($line != null) $"missing shell report line in: ($out.stdout)"
-  assert equal $line $"shell=default cwd=/workspace uid=($host_uid)"
+  let out = run-launcher ["--no-config"] ["true"]
+  assert ($out.exit_code == 0) $"container command failed: ($out.stderr)"
+  let profile = ($nu.home-dir | path join ".cache/podman-nix-dev/sandboxBase")
+  let shell = (^readlink -f ($profile | path join "shell") | str trim)
+  assert ($shell | str starts-with "/nix/store/") "base shell link must resolve into the Nix store"
+  assert ((^test -x $shell | complete).exit_code == 0) "configured shell must be executable"
   "pass"
 }
 
-def test-06-named-dev-shell-activates [] {
+def test-06-command-runs-without-devshell [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [] [".#named", "--command", "sh", "-c", 'echo "shell=$FIXTURE_SHELL"']
-  assert ($out.exit_code == 0) $"nix develop .#named failed: ($out.stderr)"
-  assert str contains $out.stdout "shell=named"
+  let out = run-launcher ["--no-config"] ["sh", "-c", 'test -z "$FIXTURE_SHELL"; echo direct-command']
+  assert ($out.exit_code == 0) $"direct command failed: ($out.stderr)"
+  assert str contains $out.stdout "direct-command"
+  assert (not ($out.stdout | str contains "activated dev shell")) "launcher should not activate the project devShell"
   "pass"
 }
 
@@ -172,7 +171,7 @@ def test-07-written-file-owned-by-invoking-user [] {
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   let f = ($fixture | path join "podman-nix-dev-test-written.txt")
   ^rm -f $f | complete | ignore
-  let out = run-launcher [] ["--command", "sh", "-c", "echo written-from-container > podman-nix-dev-test-written.txt"]
+  let out = run-launcher [] ["sh", "-c", "echo written-from-container > podman-nix-dev-test-written.txt"]
   assert ($out.exit_code == 0) $"write command failed: ($out.stderr)"
   assert ($f | path exists) "file written in the container is not visible on the host"
   let uid = (^stat -c %u $f | str trim | into int)
@@ -186,20 +185,23 @@ def test-08-argument-with-spaces-and-nonzero-exit [] {
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [] ["--command", "sh", "-c", 'echo "got: hello world this has spaces"; exit 7']
+  let out = run-launcher [] ["sh", "-c", 'echo "got: hello world this has spaces"; exit 7']
   assert equal $out.exit_code 7
   assert str contains $out.stdout "got: hello world this has spaces"
   "pass"
 }
 
-def test-09-failed-nix-develop-propagates [] {
+def test-09-command-does-not-require-flake [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let out = run-launcher [] [".#doesnotexist", "--command", "true"]
-  assert ($out.exit_code != 0) "expected nonzero exit for an unknown dev shell"
-  assert str contains ($out.stdout + $out.stderr) "does not provide attribute"
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  let out = run-launcher ["--no-config"] ["sh", "-c", "echo command-without-flake"] $d
+  rm -rf $d
+  assert ($out.exit_code == 0) $"direct command failed without project flake: ($out.stderr)"
+  assert str contains $out.stdout "command-without-flake"
   "pass"
 }
 
@@ -212,7 +214,7 @@ def test-10-image-config-cannot-override-base [] {
   let d = (^mktemp -d | str trim)
   let cfg_path = ($d | path join "cfg.nuon")
   {image: "alpine:3.22"} | to nuon | save $cfg_path
-  let out = run-launcher ["--config", $cfg_path] ["--command", "sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
+  let out = run-launcher ["--config", $cfg_path] ["sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
   rm -rf $d
   assert ($out.exit_code == 0) $"fixed scratch image failed: ($out.stderr)"
   assert str contains $out.stdout "scratch"
@@ -293,7 +295,7 @@ def test-13-mount-flag-read-write [] {
   let d = (^mktemp -d | str trim)
   "marker-flag" | save ($d | path join "marker.txt")
   let mount_list = $"[($d):/extra:rw ($d):/extra-ro:ro]"
-  let out = run-launcher ["--mount", $mount_list] ["--command", "sh", "-c", "cat /extra/marker.txt && cat /extra-ro/marker.txt && echo inner > /extra/inner.txt"]
+  let out = run-launcher ["--mount", $mount_list] ["sh", "-c", "cat /extra/marker.txt && cat /extra-ro/marker.txt && echo inner > /extra/inner.txt"]
   let f = ($d | path join "inner.txt")
   let landed = ($f | path exists)
   let content = (if $landed { $f | open | str trim } else { "" })
@@ -315,7 +317,7 @@ def test-14-config-file-mounts-and-env [] {
   "marker-cfg" | save ($d | path join "m.txt")
   let cfg_path = ($d | path join "cfg.nuon")
   {mounts: [$"($d):/cfgextra:rw"], env: {FROM_CONFIG: "config-value"}} | to nuon | save $cfg_path
-  let out = run-launcher ["--config", $cfg_path] ["--command", "sh", "-c", "cat /cfgextra/m.txt && echo cfg=$FROM_CONFIG"]
+  let out = run-launcher ["--config", $cfg_path] ["sh", "-c", "cat /cfgextra/m.txt && echo cfg=$FROM_CONFIG"]
   rm -rf $d
   assert ($out.exit_code == 0) $"config run failed: ($out.stderr)"
   assert str contains $out.stdout "marker-cfg"
@@ -334,7 +336,7 @@ def test-15-environment-flag-and-ro-mount [] {
   let env_record = {FLAG_ENV: "from-flag"} | to nuon
   let out = (run-launcher
     ["--environment", $env_record, "--mount", $"($d):/ro:ro"]
-    ["--command", "sh", "-c", 'echo "env=$FLAG_ENV"; cat /ro/ro.txt; touch /ro/x 2>/dev/null && echo writable || echo ro-denied'])
+    ["sh", "-c", 'echo "env=$FLAG_ENV"; cat /ro/ro.txt; touch /ro/x 2>/dev/null && echo writable || echo ro-denied'])
   rm -rf $d
   assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
   assert str contains $out.stdout "env=from-flag"
@@ -351,10 +353,10 @@ def test-16-base-environment-cannot-be-overridden [] {
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   let env_record = {TMPDIR: "/not-tmp", SSL_CERT_FILE: "/tmp/invalid-ca", NIX_SSL_CERT_FILE: "/tmp/invalid-ca", NODE_EXTRA_CA_CERTS: "/tmp/invalid-ca"} | to nuon
   let out = (run-launcher ["--environment", $env_record]
-    ["--command", "sh", "-c", 'set -e; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; case "$TMPDIR" in /tmp/*) ;; *) exit 11 ;; esac; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; case "$SSL_CERT_FILE" in /nix/store/*) ;; *) exit 12 ;; esac; echo fixed-base-env'])
+    ["sh", "-c", 'set -e; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; test "$TMPDIR" = /tmp; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; case "$SSL_CERT_FILE" in /nix/store/*) ;; *) exit 12 ;; esac; echo fixed-base-env'])
   assert ($out.exit_code == 0) $"base environment failed: ($out.stderr)"
   assert str contains $out.stdout "fixed-base-env"
-  assert str contains $out.stdout "tmpdir=/tmp/"
+  assert str contains $out.stdout "tmpdir=/tmp\n"
   assert str contains $out.stdout "cert=/nix/store/"
   "pass"
 }
@@ -365,11 +367,11 @@ def test-17-base-profile-provides-scratch-runtime [] {
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
   let out_link = ($nu.home-dir | path join ".cache" | path join "podman-nix-dev" | path join "sandboxBase")
-  let probe = 'set -e; command -v git; command -v pi; pi --version; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; case "$TMPDIR" in /tmp/*) ;; *) exit 11 ;; esac; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -w /tmp; echo scratch-runtime=ok'
-  let out = run-launcher ["--no-config"] ["--command", "sh", "-c", $probe]
+  let probe = 'set -e; command -v git; command -v pi; pi --version; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; test "$TMPDIR" = /tmp; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -w /tmp; echo scratch-runtime=ok'
+  let out = run-launcher ["--no-config"] ["sh", "-c", $probe]
   assert ($out.exit_code == 0) $"fixed base profile failed: ($out.stderr)"
   assert str contains $out.stdout "scratch-runtime=ok"
-  assert str contains $out.stdout "tmpdir=/tmp/"
+  assert str contains $out.stdout "tmpdir=/tmp\n"
   assert str contains $out.stdout "cert=/nix/store/"
   assert (($out_link | path exists)) "base profile should be retained by its fixed cache out-link"
   "pass"
@@ -394,7 +396,7 @@ def test-18-no-config-ignores-project-config [] {
     {env: {FROM_CONFIG: "should-not-appear"}} | to nuon | save $project_config
     {env: {FROM_USER_CONFIG: "should-not-appear"}} | to nuon | save ($user_dir | path join "config.nuon")
     let out = (with-env {XDG_CONFIG_HOME: $xdg} {
-      run-launcher ["--no-config"] ["--command", "sh", "-c", 'test -z "$FROM_CONFIG" && test -z "$FROM_USER_CONFIG" && command -v git >/dev/null && echo config-absent-base-present'] $workspace
+      run-launcher ["--no-config"] ["sh", "-c", 'test -z "$FROM_CONFIG" && test -z "$FROM_USER_CONFIG" && command -v git >/dev/null && echo config-absent-base-present'] $workspace
     })
     assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
     assert str contains $out.stdout "config-absent-base-present"
@@ -430,6 +432,8 @@ def test-20-build-sandbox-helper [] {
   let profile = ^readlink -f $out_link | str trim
   assert (($profile | path join "bin" | path join "hello") | path exists) "buildSandbox should add caller packages"
   assert (($profile | path join "etc" | path join "ssl" | path join "certs") | path exists) "buildSandbox should expose CA certificates"
+  let selected_shell = ^readlink -f ($profile | path join "shell") | str trim
+  assert equal ($selected_shell | path basename) "zsh"
   let enter = $profile | path join "enter"
   let probe = 'set -e; test "$TMPDIR" = /tmp; test "$FIXTURE_BASE_ENV" = from-build-sandbox; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; echo build-sandbox-env=ok'
   let out = (with-env {TMPDIR: "/not-tmp", SSL_CERT_FILE: "/tmp/invalid-ca", FIXTURE_BASE_ENV: "overridden"} {
@@ -451,11 +455,11 @@ def main [] {
     {name: "02 non-store nix is rejected",          run: {|| test-02-non-store-nix-is-rejected}}
     {name: "03 image env cannot override base",     run: {|| test-03-image-environment-cannot-override-base}}
     {name: "04 store info reaches daemon",          run: {|| test-04-store-info-reaches-daemon}}
-    {name: "05 default dev shell activates",        run: {|| test-05-default-dev-shell-activates}}
-    {name: "06 named dev shell activates",          run: {|| test-06-named-dev-shell-activates}}
+    {name: "05 configured shell is in profile",     run: {|| test-05-selected-shell-is-in-profile}}
+    {name: "06 direct command skips devShell",      run: {|| test-06-command-runs-without-devshell}}
     {name: "07 written file owned by user",         run: {|| test-07-written-file-owned-by-invoking-user}}
     {name: "08 spaces in args + nonzero exit",      run: {|| test-08-argument-with-spaces-and-nonzero-exit}}
-    {name: "09 failed nix develop propagates",      run: {|| test-09-failed-nix-develop-propagates}}
+    {name: "09 command does not need flake",        run: {|| test-09-command-does-not-require-flake}}
     {name: "10 image config cannot override base", run: {|| test-10-image-config-cannot-override-base}}
     {name: "11 parse-mount",                        run: {|| test-11-parse-mount}}
     {name: "12 config discovery and merge",         run: {|| test-12-config-discovery-and-merge}}

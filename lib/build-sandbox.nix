@@ -2,6 +2,7 @@
   pkgs,
   packages ? [ ],
   env ? { },
+  interactiveShell ? pkgs.bashInteractive,
 }:
 let
   lib = pkgs.lib;
@@ -34,6 +35,7 @@ let
   exports =
     values:
     lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") values;
+  shellExe = lib.getExe interactiveShell;
   enter = pkgs.writeShellScript "podman-nix-dev-enter" ''
     set -euo pipefail
     ${builtins.concatStringsSep "\n" (exports customEnv)}
@@ -45,16 +47,20 @@ pkgs.buildEnv {
   name = "podman-nix-dev-sandbox-base";
   paths = [
     pkgs.bashInteractive
-    pkgs.coreutils
+    pkgs.coreutils-full
     pkgs.findutils
     pkgs.gnugrep
     pkgs.gnused
     pkgs.cacert
   ]
-  ++ packages;
+  ++ packages
+  ++ [ interactiveShell ];
   pathsToLink = [
     "/bin"
     "/etc/ssl/certs"
   ];
-  postBuild = ''ln -s ${enter} "$out/enter"'';
+  postBuild = ''
+    ln -s ${enter} "$out/enter"
+    ln -s ${shellExe} "$out/shell"
+  '';
 }

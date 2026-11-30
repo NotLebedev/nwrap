@@ -27,6 +27,7 @@
 
       packages.${system}.sandboxBase = sandboxLib.lib.buildSandbox {
         inherit pkgs;
+        interactiveShell = pkgs.zsh;
         packages = [ pkgs.hello ];
         env = {
           FIXTURE_BASE_ENV = "from-build-sandbox";

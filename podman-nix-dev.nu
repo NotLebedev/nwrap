@@ -1,16 +1,16 @@
 #!/usr/bin/env nu
 #
-# podman-nix-dev.nu — run `nix develop` for the flake in the current directory
-# inside a disposable rootless Podman container on native Linux.
+# podman-nix-dev.nu — run a command in a disposable rootless Podman container
+# on native Linux, or open the configured interactive shell.
 #
 # Strategy:
 #   * The container is disposable (`--rm`) and uses `--userns=keep-id` so files
 #     you write into the checkout are owned by your host user.
 #   * A fixed user tools flake is built on the host. Its `enter` wrapper,
-#     utilities, and CA bundle provide the scratch runtime before `nix develop`.
+#     utilities, and CA bundle provide the scratch runtime.
 #   * /nix/store and /nix/var/nix/daemon-socket are bind-mounted read-only at
-#     the same paths, and the *host's* store-provided `nix` executable is
-#     invoked inside the container with NIX_REMOTE=daemon.
+#     the same paths. The host's store-provided `nix` is on PATH for commands
+#     that explicitly invoke it, using NIX_REMOTE=daemon.
 #   * The current directory is bind-mounted read-write at /workspace and used
 #     as the working directory.
 #   * A fresh temporary directory on the host is bind-mounted as a writable,
@@ -27,17 +27,18 @@
 #   { mounts: ["~/.pi:/home/nixdev/.pi"], env: { EDITOR: "vim" } }
 # The shared base tools flake and scratch runtime are fixed by this launcher.
 #
-# Usage (the `--` separates launcher flags from `nix develop`'s args):
-#   nu podman-nix-dev.nu --                                  # default dev shell
-#   nu podman-nix-dev.nu -- .#myshell                        # named dev shell
-#   nu podman-nix-dev.nu --mount ~/.pi:/home/nixdev/.pi -- --command pi
-#   nu podman-nix-dev.nu -- --command sh -c 'echo hi'        # non-interactive
+# Usage (the `--` separates launcher options from the container command):
+#   nu podman-nix-dev.nu --                                  # configured shell
+#   nu podman-nix-dev.nu -- git status
+#   nu podman-nix-dev.nu -- sh -c 'echo hi'
+#   nu podman-nix-dev.nu -- nix develop                      # opt in explicitly
 #
-# Everything after `--` is forwarded to `nix develop` unchanged. The entrypoint
-# runs once before it; project shell hooks may change the environment afterward.
-# Podman is invoked directly with an argument list (no Bash wrapper). The
-# launcher's exit status is the exit status of `nix develop`. No sudo, no privileged
-# mode, no host relabeling, no trusted-users changes.
+# Everything after `--` is executed directly in the container. With no command,
+# the shell selected by the base flake is started. The entrypoint sets the base
+# runtime environment once before executing the command. Podman is invoked
+# directly with an argument list (no Bash wrapper); the command's exit status is
+# returned. No sudo, no privileged mode, no host relabeling, no
+# trusted-users changes.
 
 # ---------------------------------------------------------------------------
 # Helpers (also used by test/tests.nu via `source`)
@@ -154,12 +155,12 @@ def main [
   --environment: any,
   --config: string,
   --no-config,
-  ...nix_args: any
+  ...command_args: any
 ] {
   # Arguments that Nushell parses as non-strings (numbers, booleans, ...)
   # are converted back to the text the user typed. Quoted arguments already
   # arrive as strings and pass through unchanged.
-  let nix_args = $nix_args | each { |a| $a | into string }
+  let command_args = $command_args | each { |a| $a | into string }
 
   # Runtime settings are project/user-specific; the base image and tools
   # profile are fixed by the launcher.
@@ -227,6 +228,7 @@ def main [
   let sandbox_base = ^readlink -f $out_link | str trim
   let sandbox_base_bin = $sandbox_base | path join "bin"
   let sandbox_entrypoint = $sandbox_base | path join "enter"
+  let sandbox_shell = ^readlink -f ($sandbox_base | path join "shell") | str trim
   let sandbox_certs = $sandbox_base | path join "etc" | path join "ssl" | path join "certs"
 
   # ---------------------------------------------------------------------
@@ -240,7 +242,7 @@ def main [
   # ---------------------------------------------------------------------
   let nix_bin_dir = $nix_real | path dirname
   let path_value = $"($nix_bin_dir):($sandbox_base_bin):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-  let interactive = is-terminal
+  let interactive = (is-terminal --stdin) and (is-terminal --stdout)
 
   let mount_args = $mounts | each { |m|
     if $m.host == null {
@@ -276,14 +278,13 @@ def main [
       $"--env=PATH=($path_value)"
     ]
 
-  # -it only when actually attached to a terminal; non-interactive runs must
-  # not get a forced TTY. The helper runs once as the container entrypoint.
-  # The TTY flags must come before the image name: everything after the image
-  # is the container command.
+  # -it only when stdin and stdout are terminals. The TTY flags must come
+  # before the image name.
+  let container_command = if ($command_args | is-empty) { [$sandbox_shell] } else { $command_args }
   let podman_args = $podman_args
     | append (if $interactive { ["-it", "-e", "TERM"] } else { [] })
-    | append [$"--entrypoint=($sandbox_entrypoint)", "podman-nix-dev", $nix_real, "develop"]
-    | append $nix_args
+    | append [$"--entrypoint=($sandbox_entrypoint)", "podman-nix-dev"]
+    | append $container_command
 
   # ---------------------------------------------------------------------
   # Run
@@ -301,7 +302,7 @@ def main [
     })
 
   # Clean up the disposable HOME (skipped if podman failed interactively).
-  rm -rf $home_host
+  ^podman unshare rm -rf $home_host
 
   if $rc != 0 {
     exit $rc
