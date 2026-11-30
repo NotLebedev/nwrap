@@ -62,6 +62,8 @@ def integration-gate [] {
     "no running nix daemon socket found"
   } else if $nu.os-info.arch != "x86_64" {
     $"fixture flake is pinned to x86_64-linux, host arch is ($nu.os-info.arch)"
+  } else if not (($nu.home-dir | path join ".config" | path join "podman-nix-dev" | path join "tools" | path join "flake.nix") | path exists) {
+    "fixed base tools flake is missing from ~/.config/podman-nix-dev/tools"
   } else {
     null
   }
@@ -111,16 +113,16 @@ def test-02-non-store-nix-is-rejected [] {
 # ---------------------------------------------------------------------------
 # Integration tests (skipped when the host lacks the prerequisites)
 # ---------------------------------------------------------------------------
-def test-03-missing-image-fails-cleanly [] {
+def test-03-image-environment-cannot-override-base [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
-  # No image required here; a clearly-missing localhost image must make the
-  # run fail without hanging on a pull attempt.
-  let out = (with-env {PODMAN_NIX_DEV_IMAGE: "localhost/definitely-missing-image:12345"} {
-    run-launcher [] ["--command", "true"]
+  let img = ensure-image
+  if $img != null { print $"SKIP: ($img)"; return "skip" }
+  let out = (with-env {PODMAN_NIX_DEV_IMAGE: "alpine:3.22"} {
+    run-launcher [] ["--command", "sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
   })
-  assert ($out.exit_code != 0) "expected a nonzero exit for a missing image"
-  assert str contains $out.stderr "image"
+  assert ($out.exit_code == 0) $"fixed scratch image failed: ($out.stderr)"
+  assert str contains $out.stdout "scratch"
   "pass"
 }
 
@@ -201,25 +203,19 @@ def test-09-failed-nix-develop-propagates [] {
   "pass"
 }
 
-def test-10-image-name-overridable [] {
+def test-10-image-config-cannot-override-base [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let alternate = "alpine:3.22"
-  if (^podman image exists $alternate | complete | get exit_code) != 0 {
-    print $"SKIP: alternate image ($alternate) not present and not pulled"
-    return "skip"
-  }
-  # The default image is scratch; the override must select the Alpine image.
-  let in_built = run-launcher [] ["--command", "sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
-  assert ($in_built.exit_code == 0) $"default scratch image failed: ($in_built.stderr)"
-  assert str contains $in_built.stdout "scratch"
-  let in_alternate = (with-env {PODMAN_NIX_DEV_IMAGE: $alternate} {
-    run-launcher [] ["--command", "sh", "-c", 'test -e /etc/alpine-release && echo alpine']
-  })
-  assert ($in_alternate.exit_code == 0) $"image override failed: ($in_alternate.stderr)"
-  assert str contains $in_alternate.stdout "alpine"
+  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
+  let d = (^mktemp -d | str trim)
+  let cfg_path = ($d | path join "cfg.nuon")
+  {image: "alpine:3.22"} | to nuon | save $cfg_path
+  let out = run-launcher ["--config", $cfg_path] ["--command", "sh", "-c", 'test ! -e /etc/alpine-release && echo scratch']
+  rm -rf $d
+  assert ($out.exit_code == 0) $"fixed scratch image failed: ($out.stderr)"
+  assert str contains $out.stdout "scratch"
   "pass"
 }
 
@@ -266,14 +262,10 @@ def test-12-config-discovery-and-merge [] {
   let user_dir = ($xdg | path join "podman-nix-dev")
   mkdir $user_dir
   '{
-    image: "user-image"
-    tools-flake: "/user/tools"
     mounts: ["/u:/u:ro"]
     env: { U: "u", BOTH: "user" }
   }' | save ($user_dir | path join "config.nuon")
   '{
-    image: "proj-image"
-    tools-flake: "/project/tools"
     mounts: ["/p:/p:rw"]
     env: { BOTH: "proj", P: "p" }
   }' | save ($d | path join ".podman-nix-dev.nuon")
@@ -284,9 +276,7 @@ def test-12-config-discovery-and-merge [] {
   rm -rf $d $xdg
   assert equal $out.exit_code 0
   let cfg = ($out.stdout | from nuon)
-  # project wins for image/env keys; mounts concatenate (user then project)
-  assert equal $cfg.image "proj-image"
-  assert equal $cfg."tools-flake" "/user/tools"
+  # Mounts concatenate and project environment values override user values.
   assert equal $cfg.mounts ["/u:/u:ro", "/p:/p:rw"]
   assert equal $cfg.env.BOTH "proj"
   assert equal $cfg.env.U "u"
@@ -341,8 +331,9 @@ def test-15-environment-flag-and-ro-mount [] {
   if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
   let d = (^mktemp -d | str trim)
   "ro-data" | save ($d | path join "ro.txt")
+  let env_record = {FLAG_ENV: "from-flag"} | to nuon
   let out = (run-launcher
-    ["--environment", "FLAG_ENV=from-flag", "--mount", $"($d):/ro:ro"]
+    ["--environment", $env_record, "--mount", $"($d):/ro:ro"]
     ["--command", "sh", "-c", 'echo "env=$FLAG_ENV"; cat /ro/ro.txt; touch /ro/x 2>/dev/null && echo writable || echo ro-denied'])
   rm -rf $d
   assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
@@ -353,83 +344,34 @@ def test-15-environment-flag-and-ro-mount [] {
   "pass"
 }
 
-def test-16-image-flag-overrides-config [] {
+def test-16-base-environment-cannot-be-overridden [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  let alternate = "alpine:3.22"
-  if (^podman image exists $alternate | complete | get exit_code) != 0 {
-    print $"SKIP: alternate image ($alternate) not present"
-    return "skip"
-  }
-  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
-  let d = (^mktemp -d | str trim)
-  let cfg_path = ($d | path join "cfg.nuon")
-  {image: "podman-nix-dev"} | to nuon | save $cfg_path
-  let out = (run-launcher ["--config", $cfg_path, "--image", $alternate]
-    ["--command", "sh", "-c", 'test -e /etc/alpine-release && echo alpine'])
-  rm -rf $d
-  assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
-  assert str contains $out.stdout "alpine"
+  let env_record = {TMPDIR: "/tmp", SSL_CERT_FILE: "/tmp/invalid-ca", NIX_SSL_CERT_FILE: "/tmp/invalid-ca", NODE_EXTRA_CA_CERTS: "/tmp/invalid-ca"} | to nuon
+  let out = (run-launcher ["--environment", $env_record]
+    ["--command", "sh", "-c", 'set -e; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; case "$TMPDIR" in "$HOME"/*) ;; *) exit 11 ;; esac; case "$SSL_CERT_FILE" in /nix/store/*) ;; *) exit 12 ;; esac; echo fixed-base-env'])
+  assert ($out.exit_code == 0) $"base environment failed: ($out.stderr)"
+  assert str contains $out.stdout "fixed-base-env"
+  assert str contains $out.stdout "tmpdir=/home/nixdev/"
+  assert str contains $out.stdout "cert=/nix/store/"
   "pass"
 }
 
-def test-17-tools-flake-adds-sandbox-base-tools [] {
+def test-17-base-profile-provides-scratch-runtime [] {
   let gate = integration-gate
   if $gate != null { print $"SKIP: ($gate)"; return "skip" }
   let img = ensure-image
   if $img != null { print $"SKIP: ($img)"; return "skip" }
-  if not (have mktemp) { print "SKIP: mktemp not available"; return "skip" }
-
-  let cache = (^mktemp -d | str trim)
-  let workspace = ($cache | path join "project")
-  mkdir $workspace
-  for file in ["flake.nix", "flake.lock"] {
-    open --raw ($fixture | path join $file) | save ($workspace | path join $file)
-  }
-  let config_dir = ($cache | path join "podman-nix-dev")
-  let user_config = ($config_dir | path join "config.nuon")
-  let project_config = ($workspace | path join ".podman-nix-dev.nuon")
-  let invalid_flake = ($cache | path join "invalid-tools-flake")
-  let flake_key = $fixture | hash sha256
-  let linked_output = ($config_dir | path join $"sandboxBase-($flake_key)")
-  mkdir $config_dir
-  mkdir $invalid_flake
-  try {
-    {"tools-flake": $fixture} | to nuon | save $user_config
-    {"tools-flake": $invalid_flake} | to nuon | save $project_config
-    let probe = 'command -v hello && hello; printf "entrypoint=%s\\n" "$PODMAN_NIX_DEV_TEST_ENTRYPOINT"; printf "tmpdir=%s\\n" "$TMPDIR"; printf "cert=%s\\n" "$SSL_CERT_FILE"; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -d /tmp; test -w /tmp; case "$TMPDIR" in "$HOME"/*|/tmp|/tmp/*) ;; *) exit 11 ;; esac; echo fhs-paths=ok'
-    let first = (with-env {XDG_CACHE_HOME: $cache, XDG_CONFIG_HOME: $cache} {
-      run-launcher [] ["--command", "sh", "-c", $probe] $workspace
-    })
-    let first_path = (^readlink -f $linked_output | str trim)
-    let explicit_ca = ($first_path | path join "etc" | path join "ssl" | path join "certs" | path join "ca-bundle.crt")
-
-    # CLI must override a bad user setting; project setting stays ignored.
-    {"tools-flake": $invalid_flake} | to nuon | save -f $user_config
-    let env_record = {TMPDIR: "/tmp", SSL_CERT_FILE: $explicit_ca} | to nuon
-    let second = (with-env {XDG_CACHE_HOME: $cache, XDG_CONFIG_HOME: $cache} {
-      run-launcher ["--tools-flake", $fixture, "--environment", $env_record] ["--command", "sh", "-c", $probe] $workspace
-    })
-    let second_path = (^readlink -f $linked_output | str trim)
-    let link_exists = ($linked_output | path exists)
-
-    assert ($first.exit_code == 0) $"user-config tools flake run failed: ($first.stderr)"
-    assert ($second.exit_code == 0) $"CLI tools flake override failed: ($second.stderr)"
-    assert str contains $first.stdout "/nix/store/"
-    assert str contains $first.stdout "Hello, world!"
-    assert str contains $first.stdout "entrypoint=from-fixture-enter"
-    assert str contains $first.stdout "tmpdir=/home/nixdev"
-    assert str contains $first.stdout "cert=/etc/ssl/certs/ca-bundle.crt"
-    assert str contains $first.stdout "fhs-paths=ok"
-    assert str contains $second.stdout "tmpdir=/tmp"
-    assert str contains $second.stdout $"cert=($explicit_ca)"
-    assert equal $first_path $second_path
-    assert $link_exists "tools output should be retained through a cache out-link"
-  } finally {
-    rm -rf $cache
-  }
+  let out_link = ($nu.home-dir | path join ".cache" | path join "podman-nix-dev" | path join "sandboxBase")
+  let probe = 'set -e; command -v git; command -v pi; pi --version; printf "tmpdir=%s\\ncert=%s\\n" "$TMPDIR" "$SSL_CERT_FILE"; test -r "$SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NIX_SSL_CERT_FILE"; test "$SSL_CERT_FILE" = "$NODE_EXTRA_CA_CERTS"; test -x /bin/sh; test -x /usr/bin/env; test -d /etc/ssl/certs; test -w /tmp; case "$TMPDIR" in "$HOME"/*) ;; *) exit 11 ;; esac; echo scratch-runtime=ok'
+  let out = run-launcher ["--no-config"] ["--command", "sh", "-c", $probe]
+  assert ($out.exit_code == 0) $"fixed base profile failed: ($out.stderr)"
+  assert str contains $out.stdout "scratch-runtime=ok"
+  assert str contains $out.stdout "tmpdir=/home/nixdev/"
+  assert str contains $out.stdout "cert=/nix/store/"
+  assert (($out_link | path exists)) "base profile should be retained by its fixed cache out-link"
   "pass"
 }
 
@@ -450,23 +392,25 @@ def test-18-no-config-ignores-project-config [] {
   }
   try {
     {env: {FROM_CONFIG: "should-not-appear"}} | to nuon | save $project_config
-    {"tools-flake": $fixture} | to nuon | save ($user_dir | path join "config.nuon")
+    {env: {FROM_USER_CONFIG: "should-not-appear"}} | to nuon | save ($user_dir | path join "config.nuon")
     let out = (with-env {XDG_CONFIG_HOME: $xdg} {
-      run-launcher ["--no-config"] ["--command", "sh", "-c", 'test -z "$FROM_CONFIG" && ! command -v hello >/dev/null 2>&1 && echo config-absent || echo config-leaked'] $workspace
+      run-launcher ["--no-config"] ["--command", "sh", "-c", 'test -z "$FROM_CONFIG" && test -z "$FROM_USER_CONFIG" && command -v git >/dev/null && echo config-absent-base-present'] $workspace
     })
     assert ($out.exit_code == 0) $"run failed: ($out.stderr)"
-    assert str contains $out.stdout "config-absent"
+    assert str contains $out.stdout "config-absent-base-present"
   } finally {
     rm -rf $xdg
   }
   "pass"
 }
 
-def test-19-missing-tools-flake-is-rejected [] {
-  let missing = "/definitely-not-a-podman-nix-dev-tools-flake"
-  let out = run-launcher ["--tools-flake", $missing] ["--command", "true"]
-  assert equal $out.exit_code 2
-  assert str contains $out.stderr "tools flake path does not exist"
+def test-19-config-cannot-override-base-settings [] {
+  let source_command = $"source '($launcher)'"
+  let test_command = 'normalize-config {image: "alpine:3.22", "home-dir": "/tmp", "tools-flake": "/tmp/other", mounts: [], env: {}} test | to nuon'
+  let command = [$source_command, $test_command] | str join "; "
+  let out = (^$nu_exe --no-config-file -c $command | complete)
+  assert equal $out.exit_code 0
+  assert equal ($out.stdout | from nuon) {mounts: [], env: {}}
   "pass"
 }
 
@@ -477,23 +421,23 @@ def main [] {
   let tests = [
     {name: "01 launcher parses",                    run: {|| test-01-launcher-parses}}
     {name: "02 non-store nix is rejected",          run: {|| test-02-non-store-nix-is-rejected}}
-    {name: "03 missing image fails cleanly",        run: {|| test-03-missing-image-fails-cleanly}}
+    {name: "03 image env cannot override base",     run: {|| test-03-image-environment-cannot-override-base}}
     {name: "04 store info reaches daemon",          run: {|| test-04-store-info-reaches-daemon}}
     {name: "05 default dev shell activates",        run: {|| test-05-default-dev-shell-activates}}
     {name: "06 named dev shell activates",          run: {|| test-06-named-dev-shell-activates}}
     {name: "07 written file owned by user",         run: {|| test-07-written-file-owned-by-invoking-user}}
     {name: "08 spaces in args + nonzero exit",      run: {|| test-08-argument-with-spaces-and-nonzero-exit}}
     {name: "09 failed nix develop propagates",      run: {|| test-09-failed-nix-develop-propagates}}
-    {name: "10 image name overridable",             run: {|| test-10-image-name-overridable}}
+    {name: "10 image config cannot override base", run: {|| test-10-image-config-cannot-override-base}}
     {name: "11 parse-mount",                        run: {|| test-11-parse-mount}}
     {name: "12 config discovery and merge",         run: {|| test-12-config-discovery-and-merge}}
     {name: "13 --mount flag read-write",            run: {|| test-13-mount-flag-read-write}}
     {name: "14 config file mounts and env",         run: {|| test-14-config-file-mounts-and-env}}
     {name: "15 --environment + ro mount",           run: {|| test-15-environment-flag-and-ro-mount}}
-    {name: "16 --image flag overrides config",      run: {|| test-16-image-flag-overrides-config}}
-    {name: "17 tools flake provides base tools",   run: {|| test-17-tools-flake-adds-sandbox-base-tools}}
+    {name: "16 base environment is fixed",         run: {|| test-16-base-environment-cannot-be-overridden}}
+    {name: "17 base profile provides runtime",     run: {|| test-17-base-profile-provides-scratch-runtime}}
     {name: "18 --no-config ignores config",        run: {|| test-18-no-config-ignores-project-config}}
-    {name: "19 missing tools flake is rejected",   run: {|| test-19-missing-tools-flake-is-rejected}}
+    {name: "19 config cannot override base",       run: {|| test-19-config-cannot-override-base-settings}}
   ]
 
   let results = $tests | each { |t|
