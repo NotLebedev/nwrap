@@ -1,10 +1,11 @@
 //! Command-line surface.
 //!
 //! Parsing lives here so that `main` only has to deal with "success or exit
-//! code". `clap` reports usage errors with exit code 2 and help/version with
-//! exit code 0; this launcher normalises usage errors to 1 (see `README`).
+//! code". `clap` reports usage errors itself; we only pick the exit status:
+//! help and version succeed, usage errors fail with 1 (the README documents
+//! that 2 is reserved for a missing nix daemon).
 
-use std::process::ExitCode;
+use crate::error::{Error, Result};
 
 /// Options accepted by the launcher.
 #[derive(Debug, clap::Parser)]
@@ -15,26 +16,33 @@ use std::process::ExitCode;
     long_about = None
 )]
 pub struct Options {
-    /// Only used to keep the struct non-empty while the CLI is built out.
-    #[arg(skip)]
-    _placeholder: (),
+    /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:ro|rw] for an anonymous
+    /// volume; repeatable
+    #[arg(long = "mount", value_name = "SPEC")]
+    pub mounts: Vec<String>,
+
+    /// Environment variable KEY=VALUE to set inside the sandbox; repeatable
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
+
+    /// Config file to use instead of the discovered ones
+    #[arg(long, value_name = "PATH", conflicts_with = "no_config")]
+    pub config: Option<String>,
+
+    /// Ignore config files, including the project one
+    #[arg(long)]
+    pub no_config: bool,
+
+    /// Command to run inside the sandbox; everything after `--`
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
 }
 
-/// Parse process arguments, turning `clap` failures into an exit code.
-///
-/// `clap` prints help and version to stdout and errors to stderr and reports
-/// which via [`clap::Error::use_stderr`], so we only need to pick the code.
-pub fn parse() -> Result<Options, ExitCode> {
-    match <Options as clap::Parser>::try_parse() {
-        Ok(options) => Ok(options),
-        Err(error) => {
-            let code = if error.use_stderr() {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            };
-            let _ = error.print();
-            Err(code)
-        }
-    }
+/// Parse process arguments, turning `clap` failures into an [`Error`].
+pub fn parse() -> Result<Options> {
+    <Options as clap::Parser>::try_parse().map_err(|error| {
+        let code = u8::from(error.use_stderr());
+        let _ = error.print();
+        Error::silent(code)
+    })
 }
