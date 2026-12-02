@@ -50,6 +50,10 @@ impl PathContext {
         })
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }

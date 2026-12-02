@@ -56,6 +56,11 @@ impl Error {
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit)
     }
+
+    #[cfg(test)]
+    pub fn code(&self) -> u8 {
+        self.exit
+    }
 }
 
 impl fmt::Display for Error {
@@ -68,3 +73,43 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Status a child process implies for us: its exit code, or `128 + signal`
+/// when it was killed (the shell convention the README documents).
+pub fn status_code(status: std::process::ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt;
+
+    if let Some(code) = status.code() {
+        return u8::try_from(code).unwrap_or(FAILURE);
+    }
+    status
+        .signal()
+        .and_then(|signal| u8::try_from(signal).ok())
+        .map_or(FAILURE, |signal| 128_u8.saturating_add(signal))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn exit_codes_pass_through() {
+        assert_eq!(status_code(std::process::ExitStatus::from_raw(3 << 8)), 3);
+    }
+
+    #[test]
+    fn signals_become_128_plus_the_signal() {
+        assert_eq!(status_code(std::process::ExitStatus::from_raw(9)), 137);
+        assert_eq!(status_code(std::process::ExitStatus::from_raw(2)), 130);
+    }
+
+    #[test]
+    fn silent_errors_print_nothing_but_keep_the_status() {
+        let error = Error::silent(130);
+        assert_eq!(error.code(), 130);
+        assert_eq!(error.to_string(), "failed with exit status 130");
+    }
+}

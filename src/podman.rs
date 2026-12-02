@@ -4,7 +4,9 @@
 //! asserted in tests; running it is the job of the effects layer.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use crate::error::{Error, Result, status_code};
 use crate::plan::Plan;
 
 pub const IMAGE: &str = "podman-nix-dev";
@@ -105,6 +107,19 @@ pub fn run_argv(plan: &Plan, layout: &Layout, interactive: bool) -> Vec<String> 
         argv.extend(plan.command.iter().cloned());
     }
     argv
+}
+
+pub fn run(argv: &[String]) -> Result<()> {
+    let status = Command::new("podman")
+        .args(argv)
+        .status()
+        .map_err(|error| Error::from_io("cannot run podman", &error))?;
+    if status.success() {
+        Ok(())
+    } else {
+        // Nothing to add: podman already reported the failure itself.
+        Err(Error::silent(status_code(status)))
+    }
 }
 
 #[cfg(test)]

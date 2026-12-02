@@ -25,8 +25,8 @@ unused_dependencies = "allow"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
+signal-hook = "0.4.6"
 tempfile = "3"
 toml = "1"
 
