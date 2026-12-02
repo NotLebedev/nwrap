@@ -30,9 +30,14 @@ run:
     cargo run
 
 # Nix gates: (fmt|lints|tests) as the flake defines them. `nix flake check`
-# is not used because it also builds the sandbox image derivation.
+# is not used because it also builds every package output.
 nix-check:
     nix build --no-link .#checks.x86_64-linux.format .#checks.x86_64-linux.lints .#checks.x86_64-linux.tests
 
 nix-build:
     nix build .#packages.x86_64-linux.default
+
+# End-to-end tests: rootless podman, a store-based nix with a running daemon.
+# They skip themselves when a prerequisite is missing.
+test-integration:
+    cargo test --test integration -- --ignored

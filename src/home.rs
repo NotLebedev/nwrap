@@ -29,8 +29,8 @@ impl SandboxHome {
 
 impl Drop for SandboxHome {
     fn drop(&mut self) {
-        // Best effort, like the Nushell version: a leftover directory is not
-        // worth turning a successful run into a failure report.
+        // Best effort: a leftover directory is not worth turning a successful
+        // run into a failure report.
         let _ = Command::new("podman")
             .args(["unshare", "rm", "-rf"])
             .arg(self.dir.path())

@@ -19,10 +19,6 @@ unimplemented = "deny"
 undocumented_unsafe_blocks = "deny"
 unwrap_used = "deny"
 
-# Temporary: dependencies below are declared before the modules using them.
-[workspace.lints.cargo]
-unused_dependencies = "allow"
-
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
