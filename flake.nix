@@ -1,30 +1,87 @@
 {
   description = "podman-nix-dev sandbox launcher and Nix helper";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    crane.url = "github:ipetkov/crane";
+
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { nixpkgs, ... }:
+    {
+      nixpkgs,
+      crane,
+      rust-overlay,
+      ...
+    }:
     let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-      ];
-      eachSystem = nixpkgs.lib.genAttrs systems;
+      # Only x86_64-linux is built and tested here; exposing other systems
+      # would be an untested promise, so the flake does not make it.
+      system = "x86_64-linux";
+
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ (import rust-overlay) ];
+      };
+
+      cargoToml = fromTOML (builtins.readFile ./Cargo.toml);
+
+      # The toolchain is pinned by `rust-toolchain.toml`; `rust-overlay` is
+      # only the adapter that turns that file into derivations crane can
+      # consume (cargo, rustc, clippy, rustfmt, rust-analyzer, rust-src).
+      rustBin = rust-overlay.lib.mkRustBin { } pkgs;
+      toolchain = rustBin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+      craneLib = (crane.mkLib pkgs).overrideToolchain (_: toolchain);
+
+      commonArgs = {
+        pname = "podman-nix-dev";
+        version = cargoToml.package.version;
+        src = craneLib.cleanCargoSource ./.;
+        strictDeps = true;
+      };
+
+      cargoArtifacts = craneLib.buildDepsOnly commonArgs;
     in
     {
-      lib.buildSandbox = import ./lib/build-sandbox.nix;
-
-      devShells = eachSystem (
-        system:
-        let
-          pkgs = nixpkgs.legacyPackages.${system};
-        in
-        {
-          default = pkgs.mkShell {
-            packages = with pkgs; [ nushell nix podman ];
-          };
+      packages.${system}.default = craneLib.buildPackage (
+        commonArgs
+        // {
+          inherit cargoArtifacts;
+          meta.mainProgram = "podman-nix-dev";
         }
       );
+
+      checks.${system} = {
+        format = craneLib.cargoFmt { inherit (commonArgs) src; };
+
+        lints = craneLib.cargoClippy (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+            cargoClippyExtraArgs = "--all-targets --all-features -- -D warnings";
+          }
+        );
+
+        tests = craneLib.cargoTest (
+          commonArgs
+          // {
+            inherit cargoArtifacts;
+          }
+        );
+      };
+
+      devShells.${system}.default = craneLib.devShell {
+        packages = with pkgs; [
+          just
+        ];
+      };
+
+      lib.buildSandbox = import ./lib/build-sandbox.nix;
     };
 }

@@ -1,0 +1,37 @@
+[package]
+name = "podman-nix-dev"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Run commands in a Nix-enabled, disposable-home Podman sandbox"
+publish = false
+
+[lints]
+workspace = true
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+
+# Temporary: dependencies below are declared before the modules using them.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "1"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
