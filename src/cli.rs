@@ -5,14 +5,15 @@
 //! help and version succeed, usage errors fail with 1 (the README documents
 //! that 2 is reserved for a missing nix daemon).
 
+use clap::Parser as _;
+
 use crate::error::{Error, Result};
 
-/// Options accepted by the launcher.
 #[derive(Debug, clap::Parser)]
 #[command(
-    name = "podman-nix-dev",
+    name = "nwrap",
     version,
-    about = "Run commands in a Nix-enabled, disposable-home Podman sandbox",
+    about = "Create an isolated environment for your agents with nix and podman",
     long_about = None
 )]
 pub struct Options {
@@ -40,7 +41,7 @@ pub struct Options {
 
 /// Parse process arguments, turning `clap` failures into an [`Error`].
 pub fn parse() -> Result<Options> {
-    <Options as clap::Parser>::try_parse().map_err(|error| {
+    Options::try_parse().map_err(|error| {
         let code = u8::from(error.use_stderr());
         let _ = error.print();
         Error::silent(code)

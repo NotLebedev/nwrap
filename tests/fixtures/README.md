@@ -8,7 +8,7 @@ Each directory is one scenario, set up the way a user would have it:
 | `build-sandbox/` | A flake that calls `lib.buildSandbox` with an extra package (`hello`), an environment variable, and `zsh` as its shell. |
 | `mount/` | A host directory with one file, for mount tests. |
 
-The harness copies `home/` (or just `home/.config/podman-nix-dev/tools`) with two
+The harness copies `home/` (or just `home/.config/nwrap/tools`) with two
 placeholders substituted, so the fixtures work in a checkout anywhere:
 
 | Placeholder | Replaced with |

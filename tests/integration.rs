@@ -134,7 +134,7 @@ fn base_profile_shell_is_the_configured_interpreter() {
     assert!(out.status.success(), "{}", stderr(&out));
 
     // The tools fixture selects zsh; the profile exposes it as `shell`.
-    let link = sandbox.home.join(".cache/podman-nix-dev/sandboxBase/shell");
+    let link = sandbox.home.join(".cache/nwrap/out_link/shell");
     let shell = fs::canonicalize(&link).expect("resolve the base shell link");
     assert!(shell.starts_with("/nix/store"), "{}", shell.display());
     assert_eq!(
@@ -358,8 +358,14 @@ fn config_flag_uses_the_given_file() {
     let config = dir.path().join("my-config.toml");
     fs::write(&config, "[env]\nGREETING = \"from-config\"\n").expect("write the config");
 
-    // No user or project config exists here, so the value can only come from
-    // the file passed on the command line.
+    fs::write(
+        workspace.path().join(".nwrap.toml"),
+        "[env]\nGREETING = \"from-project\"\n",
+    )
+    .expect("write the project config");
+
+    // `--config` replaces every discovered file, so the project config above
+    // must be ignored and the value can only come from the given file.
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
@@ -402,11 +408,6 @@ fn user_config_is_discovered() {
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(stdout(&out), "from-user-config|hello from the fixture");
-    assert!(
-        stderr(&out).contains("using user config: "),
-        "{}",
-        stderr(&out)
-    );
 }
 
 #[test]
@@ -418,7 +419,7 @@ fn project_config_overrides_the_user_config() {
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
     fs::write(
-        workspace.path().join(".podman-nix-dev.toml"),
+        workspace.path().join(".nwrap.toml"),
         "[env]\nGREETING = \"from-project\"\n",
     )
     .expect("write the project config");
@@ -433,8 +434,7 @@ fn project_config_overrides_the_user_config() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(stdout(&out), "from-project");
     let stderr = stderr(&out);
-    assert!(stderr.contains("using user config: "), "{stderr}");
-    assert!(stderr.contains("using project config: "), "{stderr}");
+    assert!(stderr.contains("Loading local config from "), "{stderr}");
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn no_config_ignores_discovered_config() {
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
     fs::write(
-        workspace.path().join(".podman-nix-dev.toml"),
+        workspace.path().join(".nwrap.toml"),
         "[env]\nGREETING = \"from-project\"\n",
     )
     .expect("write the project config");
@@ -466,7 +466,11 @@ fn no_config_ignores_discovered_config() {
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(stdout(&out), "greeting=");
-    assert!(!stderr(&out).contains("using "), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("not loading config from files"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -522,8 +526,8 @@ impl Sandbox {
         let root = tempdir().expect("sandbox root");
         let home = root.path().join("home");
         copy_text_tree(
-            &fixture("home/.config/podman-nix-dev/tools"),
-            &home.join(".config/podman-nix-dev/tools"),
+            &fixture("home/.config/nwrap/tools"),
+            &home.join(".config/nwrap/tools"),
         );
 
         // Rebuild every run so a stale tag cannot hide a Containerfile change.
@@ -620,13 +624,15 @@ fn home_with_config() -> TempDir {
     home
 }
 
-/// A run-shaped launcher: non-TTY stdin, the given HOME, and its own TMPDIR.
+/// A run-shaped launcher: non-TTY stdin, the given HOME, its own TMPDIR, and
+/// XDG directories kept inside that HOME so runs do not share state.
 fn launcher(home: &Path, cwd: &Path, tmp: &Path) -> Command {
     let mut command = Command::new(bin_path());
     command
         .current_dir(cwd)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("TMPDIR", tmp)
         .stdin(Stdio::null());
     command

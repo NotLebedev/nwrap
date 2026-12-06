@@ -1,0 +1,7 @@
+# The user's configuration, as installed in $XDG_CONFIG_HOME/nwrap
+# ($HOME/.config/nwrap by default).
+
+mounts = [ "@MOUNT_FIXTURE@:/mounted:ro" ]
+
+[env]
+GREETING = "from-user-config"

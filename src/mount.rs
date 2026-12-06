@@ -1,9 +1,15 @@
 //! Mount specifications: `HOST:CONTAINER[:ro|rw]` or `CONTAINER[:ro|rw]` for an
 //! anonymous volume.
 //!
-//! The container path may itself contain colons, so the split is done from the
-//! right: the last field is only treated as a mode when it is exactly `ro` or
-//! `rw`.
+//! Container paths are always absolute and may not contain colons. Host paths
+//! are taken from config files, where they must be absolute, or from the
+//! command line, where a relative path is resolved against the current
+//! directory. `~` is never expanded here: it is a shell feature, so the shell
+//! must have expanded it before the launcher sees the argument.
+//!
+//! The last field is only treated as a mode when it is exactly `ro` or `rw`.
+
+use std::path::Path;
 
 use std::fmt;
 
@@ -30,8 +36,7 @@ impl fmt::Display for Mode {
     }
 }
 
-/// A parsed mount. `host` stays exactly as the user wrote it so that warnings
-/// can quote the original instead of an expanded path.
+/// A parsed mount. `host` keeps the resolved absolute path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
     pub host: Option<String>,
@@ -39,7 +44,41 @@ pub struct Mount {
     pub mode: Mode,
 }
 
-pub fn parse_spec(spec: &str) -> Result<Mount> {
+fn resolve_host(host: &str, spec: &str, relative_base: Option<&Path>) -> Result<String> {
+    if host.starts_with('~') {
+        return Err(Error::new(format!(
+            "paths with `~` are not allowed in specs: ({spec})"
+        )));
+    }
+
+    let path = Path::new(host);
+    if path.is_absolute() {
+        return Ok(host.to_string());
+    }
+
+    match relative_base {
+        Some(base) => Ok(base.join(path).to_string_lossy().into_owned()),
+        None => Err(Error::new(format!(
+            "non-absolute host path in mount spec ({spec})"
+        ))),
+    }
+}
+
+fn parse_container_path(container: &str, spec: &str) -> Result<String> {
+    if container.is_empty() {
+        return Err(Error::new(format!(
+            "empty container path in mount spec ({spec})"
+        )));
+    }
+    if !container.starts_with('/') {
+        return Err(Error::new(format!(
+            "non-absolute container path in mount spec ({spec})"
+        )));
+    }
+    Ok(container.to_string())
+}
+
+pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Err(Error::new("empty mount spec"));
@@ -63,37 +102,31 @@ pub fn parse_spec(spec: &str) -> Result<Mount> {
     };
 
     match body {
-        [] => Err(Error::new(format!("unparsable mount spec: ({spec})"))),
         [container] => {
-            if container.is_empty() {
-                return Err(Error::new(format!(
-                    "empty container path in mount spec ({spec})"
-                )));
-            }
+            let container = parse_container_path(container, spec)?;
             Ok(Mount {
                 host: None,
-                container: (*container).to_string(),
-                mode,
-            })
-        }
-        [host, rest @ ..] => {
-            if !(host.starts_with('/') || host.starts_with('~')) {
-                return Err(Error::new(format!(
-                    "host path in mount spec ({spec}) must be absolute or start with ~"
-                )));
-            }
-            let container = rest.join(":");
-            if container.is_empty() {
-                return Err(Error::new(format!(
-                    "empty container path in mount spec ({spec})"
-                )));
-            }
-            Ok(Mount {
-                host: Some((*host).to_string()),
                 container,
                 mode,
             })
         }
+        [host, container] => {
+            if host.is_empty() {
+                return Err(Error::new(format!(
+                    "empty host path in mount spec ({spec})"
+                )));
+            }
+            let host = resolve_host(host, spec, relative_base)?;
+            let container = parse_container_path(container, spec)?;
+            Ok(Mount {
+                host: Some(host),
+                container,
+                mode,
+            })
+        }
+        _ => Err(Error::new(format!(
+            "mount spec ({spec}) has too many ':' separators; container paths may not contain ':'"
+        ))),
     }
 }
 
@@ -104,18 +137,19 @@ mod tests {
     use super::*;
 
     fn parsed(spec: &str) -> Mount {
-        match parse_spec(spec) {
-            Ok(mount) => mount,
-            Err(error) => unreachable!("expected {spec} to parse, got {error}"),
-        }
+        parse_spec(spec, None).expect("absolute spec should parse")
+    }
+
+    fn parsed_from(spec: &str, base: &str) -> Mount {
+        parse_spec(spec, Some(Path::new(base))).expect("spec should parse")
     }
 
     #[test]
     fn host_and_container_default_to_read_write() {
         assert_eq!(
-            parsed("~/.pi:/home/nixdev/.pi"),
+            parsed("/home/nixdev/.pi:/home/nixdev/.pi"),
             Mount {
-                host: Some("~/.pi".to_string()),
+                host: Some("/home/nixdev/.pi".to_string()),
                 container: "/home/nixdev/.pi".to_string(),
                 mode: Mode::ReadWrite,
             }
@@ -135,36 +169,85 @@ mod tests {
     }
 
     #[test]
-    fn container_path_may_contain_colons() {
-        assert_eq!(
-            parsed("/a:/b:c:ro"),
-            Mount {
-                host: Some("/a".to_string()),
-                container: "/b:c".to_string(),
-                mode: Mode::ReadOnly,
-            }
-        );
+    fn container_colons_are_rejected() {
+        for spec in ["/a:/b:c", "/a:/b:c:ro"] {
+            let error = parse_spec(spec, None);
+            assert!(
+                error
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("too many ':' separators")),
+                "{spec:?}: unexpected result: {error:?}"
+            );
+        }
     }
 
     #[test]
-    fn anonymous_volume_without_host() {
+    fn absolute_anonymous_volume() {
         assert_eq!(
-            parsed("tmpvol:ro"),
+            parsed("/tmpvol:ro"),
             Mount {
                 host: None,
-                container: "tmpvol".to_string(),
+                container: "/tmpvol".to_string(),
                 mode: Mode::ReadOnly,
             }
         );
     }
 
     #[test]
-    fn relative_host_paths_are_rejected() {
-        let error = parse_spec("relative/path:/x");
+    fn non_absolute_container_paths_are_rejected() {
+        for spec in ["tmpvol:ro", "/a:b"] {
+            let error = parse_spec(spec, None);
+            assert!(
+                error
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("non-absolute container path")),
+                "{spec:?}: unexpected result: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_hosts_need_a_base() {
+        for spec in ["data:/data", "./data:/data"] {
+            assert!(
+                parse_spec(spec, None).is_err(),
+                "{spec:?} must not parse without a base"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_hosts_are_resolved_against_the_base() {
+        assert_eq!(
+            parsed_from("data:/data", "/work").host.as_deref(),
+            Some("/work/data")
+        );
+        assert_eq!(
+            parsed_from("./data:/data", "/work").host.as_deref(),
+            Some("/work/./data")
+        );
+    }
+
+    #[test]
+    fn tilde_hosts_are_rejected() {
+        for base in [None, Some(Path::new("/work"))] {
+            let error = parse_spec("~/.pi:/home/nixdev/.pi", base);
+            assert!(
+                error
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains('~')),
+                "unexpected result: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_host_paths_are_rejected() {
+        let error = parse_spec(":/x", None);
         assert!(
             error
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("must be absolute")),
+                .is_err_and(|error| error.to_string().contains("empty host path")),
             "unexpected result: {error:?}"
         );
     }
@@ -172,7 +255,7 @@ mod tests {
     #[test]
     fn malformed_specs_are_rejected() {
         for spec in ["", "ro", "rw", "/a:", ":ro"] {
-            assert!(parse_spec(spec).is_err(), "{spec:?} should not parse");
+            assert!(parse_spec(spec, None).is_err(), "{spec:?} should not parse");
         }
     }
 }

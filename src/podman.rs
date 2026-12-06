@@ -3,11 +3,11 @@
 //! Everything here is pure string building so the exact argument vector can be
 //! asserted in tests; running it is the job of the effects layer.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
+use crate::config::Config;
 use crate::error::{Error, Result, status_code};
-use crate::plan::Plan;
 
 pub const IMAGE: &str = "podman-nix-dev";
 pub const CONTAINER_HOME: &str = "/home/nixdev";
@@ -48,14 +48,14 @@ impl Layout {
     }
 }
 
-fn mount_arg(host: Option<&Path>, container: &str, mode: &str) -> String {
+fn mount_arg(host: Option<&str>, container: &str, mode: &str) -> String {
     host.map_or_else(
         || format!("--volume={container}:{mode}"),
-        |host| format!("--volume={}:{container}:{mode}", host.display()),
+        |host| format!("--volume={host}:{container}:{mode}"),
     )
 }
 
-pub fn run_argv(plan: &Plan, layout: &Layout, interactive: bool) -> Vec<String> {
+pub fn run_argv(config: &Config, layout: &Layout, interactive: bool) -> Vec<String> {
     let mut argv = vec![
         "run".to_string(),
         "--userns=keep-id".to_string(),
@@ -76,12 +76,14 @@ pub fn run_argv(plan: &Plan, layout: &Layout, interactive: bool) -> Vec<String> 
     ];
 
     argv.extend(
-        plan.mounts
+        config
+            .mounts
             .iter()
             .map(|mount| mount_arg(mount.host.as_deref(), &mount.container, mount.mode.as_str())),
     );
     argv.extend(
-        plan.env
+        config
+            .env
             .iter()
             .map(|(key, value)| format!("--env={key}={value}")),
     );
@@ -101,10 +103,10 @@ pub fn run_argv(plan: &Plan, layout: &Layout, interactive: bool) -> Vec<String> 
         layout.sandbox_base.join("enter").display()
     ));
     argv.push(IMAGE.to_string());
-    if plan.command.is_empty() {
+    if config.command.is_empty() {
         argv.push(layout.shell.display().to_string());
     } else {
-        argv.extend(plan.command.iter().cloned());
+        argv.extend(config.command.iter().cloned());
     }
     argv
 }
@@ -127,8 +129,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::mount::Mode;
-    use crate::plan::ResolvedMount;
+    use crate::mount::{Mode, Mount};
 
     fn layout() -> Layout {
         Layout {
@@ -140,23 +141,24 @@ mod tests {
         }
     }
 
-    fn plan(command: &[&str]) -> Plan {
-        Plan {
+    fn plan(command: &[&str]) -> Config {
+        Config {
             mounts: vec![
-                ResolvedMount {
-                    host: Some(PathBuf::from("/home/u/.pi")),
+                Mount {
+                    host: Some("/home/u/.pi".to_string()),
                     container: "/home/nixdev/.pi".to_string(),
                     mode: Mode::ReadWrite,
                 },
-                ResolvedMount {
+                Mount {
                     host: None,
                     container: "/scratch".to_string(),
                     mode: Mode::ReadOnly,
                 },
             ],
-            env: vec![("EDITOR".to_string(), "hx".to_string())],
+            env: [("EDITOR".to_string(), "hx".to_string())]
+                .into_iter()
+                .collect(),
             command: command.iter().map(|value| (*value).to_string()).collect(),
-            notices: Vec::new(),
         }
     }
 

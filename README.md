@@ -26,8 +26,11 @@ is no image option, environment variable, or config key for it. At start-up the
 launcher builds this host flake:
 
 ```text
-~/.config/podman-nix-dev/tools#sandboxBase
+$XDG_CONFIG_HOME/nwrap/tools#sandboxBase
 ```
+
+`XDG_CONFIG_HOME` defaults to `~/.config`, so the usual location is
+`~/.config/nwrap/tools`.
 
 There are no base-flake, home-directory, or base-environment overrides. The
 flake must expose `packages.<system>.sandboxBase` with:
@@ -73,7 +76,7 @@ the selected executable is linked as `$out/shell`. Callers provide only extra
 (`HOME`, `NIX_REMOTE`, `NIX_EXTRA_EXPERIMENTAL_FEATURES`, `SSL_CERT_FILE`,
 `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`). Pin nixpkgs in
 `flake.lock` so tools do not drift. The built profile is retained through
-`~/.cache/podman-nix-dev/sandboxBase`.
+`$XDG_CACHE_HOME/nwrap/out_link` (`~/.cache/nwrap/out_link` by default).
 
 ## Runtime
 
@@ -111,7 +114,7 @@ podman-nix-dev -- pi --version
 podman-nix-dev -- nix develop --command sh -c 'echo in devShell'
 
 # Project-specific mounts and environment values
-podman-nix-dev --mount '~/.pi:/home/nixdev/.pi' --mount '/tmp/cache:/cache:ro' \
+podman-nix-dev --mount "$HOME/.pi:/home/nixdev/.pi" --mount '/tmp/cache:/cache:ro' \
   --env EDITOR=vim -- env
 ```
 
@@ -123,22 +126,28 @@ podman-nix-dev --mount '~/.pi:/home/nixdev/.pi' --mount '/tmp/cache:/cache:ro' \
 | `--no-config` | Ignore user and project config; the fixed base still loads |
 | `-- <COMMAND>...` | Command to run in the container (default: the base shell) |
 
-Mount hosts are expanded from `~` and resolved against the working directory;
-relative hosts are rejected, and a missing host path produces a warning (Podman
-creates it).
+On the command line, a mount host may be relative; it is resolved against the
+working directory. In config files hosts must be absolute. Container paths are
+always absolute, a container path may not contain `:`, and an anonymous volume
+needs an absolute container path. `~` is never expanded by the launcher: it is
+a shell feature, so write `"$HOME/..."` or let the shell expand an unquoted
+`~`. A missing host path is left to Podman, which creates it.
 
 ## Configuration
 
-The launcher reads `$XDG_CONFIG_HOME/podman-nix-dev/config.toml` (default
-`~/.config/...`) and `./.podman-nix-dev.toml`. Both are optional, and each
-discovered file is reported on stderr as `using user config: …` /
-`using project config: …`. Project mounts are appended to user mounts; project
-environment values override user values; `--mount`/`--env` come last.
+The launcher reads `$XDG_CONFIG_HOME/nwrap/config.toml` (default
+`~/.config/nwrap/config.toml`) and `./.nwrap.toml`. The user config must exist;
+a missing file is an error. The project file is optional. Project mounts are
+appended to user mounts; project environment values override user values;
+`--mount`/`--env` come last. `--config` replaces both discovered files.
+Informational messages (`not loading config from files`, `Loading local
+config from …`, and environment overrides) go to stderr; stdout is reserved for
+the command.
 
 ```toml
 # User or project configuration: only these two keys exist.
 mounts = [
-  "~/.pi:/home/nixdev/.pi",
+  "/home/<user>/.pi:/home/nixdev/.pi",
   "/srv/cache:/cache:ro",
 ]
 
@@ -171,7 +180,7 @@ error: NAR hash mismatch in input 'path:/path/to/docker-with-nix-sandbox?narHash
 Refresh the input, then retry:
 
 ```sh
-cd ~/.config/podman-nix-dev/tools && nix flake lock --update-input sandboxLib
+cd ~/.config/nwrap/tools && nix flake lock --update-input sandboxLib
 ```
 
 ## Tests
@@ -181,11 +190,11 @@ just test              # unit tests + the fast launcher tests
 just test-integration  # the end-to-end sandbox tests
 ```
 
-Unit tests cover mount/config/env parsing, plan resolution, the podman argv, and
-nix discovery. `tests/integration.rs` adds two fast process-level tests (missing
-store `nix`, strict config) plus end-to-end tests: daemon access, the base
-profile's tools and shell, user-owned files, argument and exit-status fidelity,
-`--mount` (read-write and read-only), `--env`, the three config sources,
+Unit tests cover mount/config/env parsing, config resolution, the podman argv,
+and nix discovery. `tests/integration.rs` adds two fast process-level tests
+(missing store `nix`, strict config) plus end-to-end tests: daemon access, the
+base profile's tools and shell, user-owned files, argument and exit-status
+fidelity, `--mount` (read-write and read-only), `--env`, the config sources,
 `--no-config`, home cleanup, and `buildSandbox` itself.
 
 The end-to-end tests are `#[ignore]`d and print a `SKIP:` line unless the host

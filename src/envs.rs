@@ -3,8 +3,6 @@
 //! Config files carry a table, the command line carries `KEY=VALUE`, and both
 //! end up as `(key, value)` pairs in the order podman should see them.
 
-use std::collections::BTreeMap;
-
 use crate::error::{Error, Result};
 
 /// Parse `KEY=VALUE` from `--env`. Everything after the first `=` is the value,
@@ -17,14 +15,6 @@ pub fn parse_assignment(spec: &str) -> Result<(String, String)> {
         return Err(Error::new(format!("--env expects KEY=VALUE, got ({spec})")));
     }
     Ok((key.to_string(), value.to_string()))
-}
-
-/// Config tables are already keyed, so no parsing is needed; a `BTreeMap` also
-/// gives a stable order across runs.
-pub fn from_config(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    env.iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 #[cfg(test)]
@@ -66,19 +56,5 @@ mod tests {
     #[test]
     fn empty_key_is_rejected() {
         assert!(parse_assignment("=value").is_err());
-    }
-
-    #[test]
-    fn config_entries_keep_a_stable_order() {
-        let mut env = BTreeMap::new();
-        env.insert("B".to_string(), "2".to_string());
-        env.insert("A".to_string(), "1".to_string());
-        assert_eq!(
-            from_config(&env),
-            vec![
-                ("A".to_string(), "1".to_string()),
-                ("B".to_string(), "2".to_string()),
-            ]
-        );
     }
 }

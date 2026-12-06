@@ -1,6 +1,6 @@
 //! Launcher for the Podman/Nix sandbox: parses the CLI and the config files,
-//! resolves them into a `Plan`, builds the base profile, and runs podman with
-//! the planned arguments.
+//! resolves them into a `Config`, builds the base profile, and runs podman with
+//! the resolved arguments.
 
 mod cli;
 mod config;
@@ -10,7 +10,6 @@ mod home;
 mod mount;
 mod nix;
 mod paths;
-mod plan;
 mod podman;
 mod signal;
 
@@ -22,7 +21,6 @@ use std::process::ExitCode;
 use error::{Error, Result};
 use home::SandboxHome;
 use paths::PathContext;
-use plan::Plan;
 use podman::Layout;
 use signal::IgnoreSigint;
 
@@ -39,15 +37,11 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode> {
     let options = cli::parse()?;
     let paths = PathContext::from_env()?;
-    let configs = config::load(options.config.as_deref(), options.no_config, &paths)?;
-    let plan = Plan::resolve(&options, &configs, &paths)?;
-    for notice in &plan.notices {
-        eprintln!("{notice}");
-    }
+    let config = config::load(&options, &paths)?;
 
     let nix = nix::find_executable()?;
     nix::ensure_daemon()?;
-    let sandbox_base = nix::build_base_profile(paths.home())?;
+    let sandbox_base = nix::build_base_profile(&paths)?;
     let shell = resolve_shell(&sandbox_base)?;
     let home = SandboxHome::create()?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -60,7 +54,7 @@ fn run() -> Result<ExitCode> {
         workspace: paths.cwd().to_path_buf(),
     };
 
-    let argv = podman::run_argv(&plan, &layout, interactive);
+    let argv = podman::run_argv(&config, &layout, interactive);
     // The guard is dropped before the home is cleaned up, so a second Ctrl-C
     // during cleanup behaves normally again.
     let _sigint = interactive.then(IgnoreSigint::install).transpose()?;

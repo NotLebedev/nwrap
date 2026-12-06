@@ -1,6 +1,0 @@
-# The user's configuration, as installed in $HOME/.config/podman-nix-dev.
-
-mounts = [ "@MOUNT_FIXTURE@:/mounted:ro" ]
-
-[env]
-GREETING = "from-user-config"

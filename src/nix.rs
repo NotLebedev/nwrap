@@ -11,25 +11,14 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::error::{Error, Result, status_code};
+use crate::paths::PathContext;
 use crate::podman::DAEMON_SOCKET;
 
-pub const STORE: &str = "/nix/store";
-/// Base flake that defines the tools every sandbox starts from.
-///
-/// It consumes this repository as a `path:` input, and Nix pins path inputs by
-/// their NAR hash. Editing the repository therefore invalidates the base flake
-/// until it is re-locked:
-///
-/// ```console
-/// cd ~/.config/podman-nix-dev/tools && nix flake lock --update-input sandboxLib
-/// ```
-const BASE_FLAKE: &str = ".config/podman-nix-dev/tools";
-/// Retained profile, so repeated runs do not rebuild the base.
-const OUT_LINK: &str = ".cache/podman-nix-dev/sandboxBase";
+const STORE: &str = "/nix/store";
 
 pub fn find_executable() -> Result<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();
@@ -39,7 +28,7 @@ pub fn find_executable() -> Result<PathBuf> {
 /// Resolve the first executable `nix` on `path` and insist it lives in the
 /// store. Split from [`find_executable`] so tests can supply their own search
 /// path.
-pub fn find_in(path: &OsStr) -> Result<PathBuf> {
+fn find_in(path: &OsStr) -> Result<PathBuf> {
     for dir in env::split_paths(path) {
         let candidate = dir.join("nix");
         let Ok(metadata) = fs::metadata(&candidate) else {
@@ -51,15 +40,17 @@ pub fn find_in(path: &OsStr) -> Result<PathBuf> {
         let resolved = fs::canonicalize(&candidate).map_err(|error| {
             Error::from_io(&format!("cannot resolve {}", candidate.display()), &error)
         })?;
+
         if resolved.starts_with(STORE) {
             return Ok(resolved);
         }
+
         return Err(Error::with_code(
             format!(
                 "host 'nix' resolved to ({}), which is not inside {STORE}. \
-                 podman-nix-dev bind-mounts {STORE} read-only, so the nix executable and \
+                 nwrap bind-mounts {STORE} read-only, so the nix executable and \
                  its dependencies must live in the store to be usable inside the container.",
-                resolved.display()
+                resolved.display(),
             ),
             127,
         ));
@@ -116,9 +107,9 @@ pub fn ensure_daemon() -> Result<()> {
 ///
 /// Output is inherited rather than captured: on success `--quiet` keeps it
 /// silent, and on failure nix's own message already explains what is wrong.
-pub fn build_base_profile(home: &Path) -> Result<PathBuf> {
-    let flake = home.join(BASE_FLAKE);
-    let out_link = home.join(OUT_LINK);
+pub fn build_base_profile(paths: &PathContext) -> Result<PathBuf> {
+    let flake = paths.flake();
+    let out_link = paths.out_link();
     if let Some(parent) = out_link.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             Error::from_io(&format!("cannot create {}", parent.display()), &error)
@@ -129,7 +120,7 @@ pub fn build_base_profile(home: &Path) -> Result<PathBuf> {
         .args(["build", "--extra-experimental-features"])
         .arg("nix-command flakes")
         .args(["--quiet", "--out-link"])
-        .arg(&out_link)
+        .arg(out_link)
         .arg(format!("{}#sandboxBase", flake.display()))
         .env("NIX_REMOTE", "daemon")
         .status()
@@ -138,7 +129,7 @@ pub fn build_base_profile(home: &Path) -> Result<PathBuf> {
         return Err(Error::silent(status_code(status)));
     }
 
-    fs::canonicalize(&out_link).map_err(|error| {
+    fs::canonicalize(out_link).map_err(|error| {
         Error::from_io(
             &format!("cannot resolve the base profile {}", out_link.display()),
             &error,
