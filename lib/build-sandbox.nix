@@ -57,7 +57,7 @@ pkgs.buildEnv {
   ++ [ interactiveShell ];
   pathsToLink = [
     "/bin"
-    "/etc/ssl/certs"
+    "/etc"
   ];
   postBuild = ''
     ln -s ${enter} "$out/enter"

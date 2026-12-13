@@ -108,6 +108,13 @@ fn base_profile_supplies_tools_and_environment() {
         "command -v hello; ",
         "test \"$FIXTURE_BASE_ENV\" = from-base-profile; ",
         "test -d /etc/ssl/certs; ",
+        "test -L /bin/sh; ",
+        "test -L /usr/bin/env; ",
+        "test \"$(readlink -f /usr/bin/env)\" = \"$(readlink -f \"$(command -v env)\")\"; ",
+        "printf '#!/usr/bin/env bash\\necho shebang-ok\\n' > /tmp/probe; ",
+        "chmod +x /tmp/probe; ",
+        "test \"$(/tmp/probe)\" = shebang-ok; ",
+        "case \":$PATH:\" in *:/run/nwrap/bin:*) ;; *) exit 1;; esac; ",
         "test -w /tmp"
     );
 
@@ -118,7 +125,11 @@ fn base_profile_supplies_tools_and_environment() {
     );
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(stdout(&out).contains("/nix/store/"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("/run/nwrap/bin/hello"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]

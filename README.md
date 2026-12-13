@@ -32,8 +32,9 @@ $XDG_CONFIG_HOME/nwrap/tools#sandboxBase
 There are no base-flake, home-directory, or base-environment overrides. The
 flake must expose `packages.<system>.sandboxBase` with:
 
-- `bin/` — tools added to `PATH` and mounted at `/bin` and `/usr/bin`;
-- `etc/ssl/certs/` — the CA certificates, mounted at `/etc/ssl/certs`;
+- `bin/` — tools added to `PATH` and mounted at `/run/nwrap/bin`;
+- `etc/` — mounted under `/etc` entry by entry (the CA certificates live in
+  `etc/ssl/certs`);
 - executable `enter` — the sandbox entrypoint;
 - executable `shell` — the selected interactive shell, used if no command is given.
 
@@ -111,15 +112,21 @@ the command — it creates no files or symlinks.
 | `/nix/store` | host store | ro | launcher |
 | `/nix/var/nix/daemon-socket` | host daemon socket | ro | launcher |
 | `/home/nixdev` | fresh host temporary directory | rw | launcher |
-| `/bin`, `/usr/bin` | base profile `bin/` | ro | launcher |
-| `/etc/ssl/certs` | base profile `etc/ssl/certs` | ro | launcher |
+| `/run/nwrap/bin` | base profile `bin/` | ro | launcher |
+| `/etc/*` | base profile `etc/*`, one bind per entry | ro | launcher |
+| `/bin/sh`, `/usr/bin/env` | links to `/run/nwrap/bin/{sh,env}` | — | launcher |
 | `/etc/hosts`, `/etc/resolv.conf` | host files, when they exist | ro | launcher |
 | user mounts | host directory (rw/ro), or an empty directory (rw) | rw/ro | config, `--mount` |
 
-`/usr/bin` matters even though it is not on `PATH`: it makes `#!/usr/bin/env`
-scripts work. `PATH` contains only the store-provided `nix` and the base
-profile's `bin`; FHS directories such as `/usr/local/bin` or `/usr/sbin` do not
-exist in the empty root, so they are not listed.
+Unlike an FHS system, the sandbox does not spread packages over `/bin` and
+`/usr/bin`. The base profile's tools live at `/run/nwrap/bin`, the analogue of
+NixOS's `/run/current-system/sw/bin`, and that path is what `PATH` contains
+alongside the store-provided `nix`. The only FHS entries are the two
+compatibility links NixOS itself provides — `/bin/sh` and `/usr/bin/env` — so
+`#!/bin/sh` and `#!/usr/bin/env` shebangs work. `#!/bin/bash` does not; that
+path does not exist on NixOS either. Nix store paths are hashed and cannot be
+merged into a single system directory; the profile is the place where tools are
+collected, and FHS layouts are left to `buildFHSEnv`-style environments.
 
 ## Usage
 

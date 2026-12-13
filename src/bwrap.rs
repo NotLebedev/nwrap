@@ -19,15 +19,20 @@ use crate::mount::{Mode, Mount};
 pub const CONTAINER_HOME: &str = "/home/nixdev";
 pub const DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket";
 const WORKSPACE: &str = "/workspace";
+/// Stable sandbox path for the base profile's tools, like NixOS's
+/// `/run/current-system/sw/bin`.
+const RUNTIME_BIN: &str = "/run/nwrap/bin";
 
 /// Host and profile locations that the sandbox is assembled from.
 #[derive(Debug, Clone)]
 pub struct Layout {
     /// Directory containing the resolved `nix` executable.
     pub nix_bin_dir: PathBuf,
-    /// Built base profile (`sandboxBase`) with `bin`, `etc/ssl/certs`, `enter`
-    /// and `shell`.
+    /// Built base profile (`sandboxBase`) with `bin`, `etc`, `enter` and
+    /// `shell`.
     pub sandbox_base: PathBuf,
+    /// Entries of `sandboxBase/etc`, each mounted read-only at `/etc/<name>`.
+    pub etc_entries: Vec<String>,
     /// Target of `sandboxBase/shell`; the default command inside the sandbox.
     pub shell: PathBuf,
     /// Throwaway host directory mounted as the sandbox home.
@@ -38,14 +43,10 @@ pub struct Layout {
 
 impl Layout {
     /// The sandbox `PATH`: the store-provided `nix` and the base profile's
-    /// `bin`. Nothing else exists in the empty root, so FHS directories such
+    /// tools. Nothing else exists in the empty root, so FHS directories such
     /// as `/usr/sbin` or `/usr/local/bin` would only add dead entries.
     fn path(&self) -> String {
-        format!(
-            "{}:{}",
-            self.nix_bin_dir.display(),
-            self.sandbox_base.join("bin").display()
-        )
+        format!("{}:{}", self.nix_bin_dir.display(), RUNTIME_BIN)
     }
 }
 
@@ -57,6 +58,16 @@ fn option(flag: &str, value: impl fmt::Display) -> [String; 2] {
 /// A bind mount, which bubblewrap spells as three arguments.
 fn bind(flag: &str, source: impl fmt::Display, target: impl fmt::Display) -> [String; 3] {
     [flag.to_string(), source.to_string(), target.to_string()]
+}
+
+/// `--symlink TARGET LINK`, which creates `LINK` in the new root pointing at
+/// `TARGET`. Missing parents are created by bubblewrap.
+fn symlink(target: impl fmt::Display, link: impl fmt::Display) -> [String; 3] {
+    [
+        "--symlink".to_string(),
+        target.to_string(),
+        link.to_string(),
+    ]
 }
 
 fn environment(key: &str, value: impl fmt::Display) -> [String; 3] {
@@ -113,18 +124,18 @@ pub fn run_argv(
     argv.extend(bind(
         "--ro-bind",
         layout.sandbox_base.join("bin").display(),
-        "/bin",
+        RUNTIME_BIN,
     ));
-    argv.extend(bind(
-        "--ro-bind",
-        layout.sandbox_base.join("bin").display(),
-        "/usr/bin",
-    ));
-    argv.extend(bind(
-        "--ro-bind",
-        layout.sandbox_base.join("etc/ssl/certs").display(),
-        "/etc/ssl/certs",
-    ));
+    // NixOS has exactly two FHS entry points because shebangs hardcode them;
+    // the rest of `/bin` and `/usr/bin` stays absent.
+    argv.extend(symlink(format!("{RUNTIME_BIN}/sh"), "/bin/sh"));
+    argv.extend(symlink(format!("{RUNTIME_BIN}/env"), "/usr/bin/env"));
+    // Every entry of the profile's `etc` lands at the matching path, so
+    // packages can ship configuration (the CA certificates by default).
+    for name in &layout.etc_entries {
+        let source = layout.sandbox_base.join("etc").join(name);
+        argv.extend(bind("--ro-bind", source.display(), format!("/etc/{name}")));
+    }
     // Mount the host copies when they exist so name resolution behaves the
     // same as on the host.
     argv.extend(bind("--ro-bind-try", "/etc/hosts", "/etc/hosts"));
@@ -192,6 +203,30 @@ pub fn ensure_mount_sources(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Names of the entries in the base profile's `etc`, sorted so the argument
+/// vector is deterministic. A profile without `etc` contributes nothing.
+pub fn etc_entries(sandbox_base: &Path) -> Result<Vec<String>> {
+    let etc = sandbox_base.join("etc");
+    let entries = match fs::read_dir(&etc) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(Error::from_io(
+                &format!("cannot read {}", etc.display()),
+                &error,
+            ));
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| Error::from_io(&format!("cannot read {}", etc.display()), &error))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
 pub fn run(argv: &[String]) -> Result<()> {
     let status = Command::new("bwrap")
         .args(argv)
@@ -216,6 +251,7 @@ mod tests {
         Layout {
             nix_bin_dir: PathBuf::from("/nix/store/nix-bin"),
             sandbox_base: PathBuf::from("/nix/store/base-profile"),
+            etc_entries: vec!["ssl".to_string()],
             shell: PathBuf::from("/nix/store/bash/bin/bash"),
             sandbox_home: PathBuf::from("/tmp/home.abc"),
             workspace: PathBuf::from("/work/project"),
@@ -278,13 +314,16 @@ mod tests {
                 "/home/nixdev",
                 "--ro-bind",
                 "/nix/store/base-profile/bin",
-                "/bin",
+                "/run/nwrap/bin",
+                "--symlink",
+                "/run/nwrap/bin/sh",
+                "/bin/sh",
+                "--symlink",
+                "/run/nwrap/bin/env",
+                "/usr/bin/env",
                 "--ro-bind",
-                "/nix/store/base-profile/bin",
-                "/usr/bin",
-                "--ro-bind",
-                "/nix/store/base-profile/etc/ssl/certs",
-                "/etc/ssl/certs",
+                "/nix/store/base-profile/etc/ssl",
+                "/etc/ssl",
                 "--ro-bind-try",
                 "/etc/hosts",
                 "/etc/hosts",
@@ -314,7 +353,7 @@ mod tests {
                 "/home/nixdev",
                 "--setenv",
                 "PATH",
-                "/nix/store/nix-bin:/nix/store/base-profile/bin",
+                "/nix/store/nix-bin:/run/nwrap/bin",
                 "--",
                 "/nix/store/base-profile/enter",
                 "nix",

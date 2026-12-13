@@ -43,12 +43,14 @@ fn run() -> Result<ExitCode> {
     nix::ensure_daemon()?;
     let sandbox_base = nix::build_base_profile(&paths)?;
     let shell = resolve_shell(&sandbox_base)?;
+    let etc_entries = bwrap::etc_entries(&sandbox_base)?;
     let home = SandboxHome::create()?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let layout = Layout {
         nix_bin_dir: nix.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
         sandbox_base,
+        etc_entries,
         shell,
         sandbox_home: home.path().to_path_buf(),
         workspace: paths.cwd().to_path_buf(),
