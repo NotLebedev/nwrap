@@ -28,7 +28,7 @@ struct ParsedConfig {
 /// The merged result of every config source that was read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
-    /// Mount points, in the order podman should receive them.
+    /// Mount points, in the order `bwrap` should receive them.
     pub mounts: Vec<Mount>,
     /// Environment variables; later sources overwrite earlier ones.
     pub env: BTreeMap<String, String>,
@@ -131,7 +131,7 @@ pub fn load(options: &cli::Options, ctx: &PathContext) -> Result<Config> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
     use super::*;
     use crate::mount::Mode;
@@ -152,8 +152,8 @@ mod tests {
     }
 
     fn mount(host: &str, container: &str, mode: Mode) -> Mount {
-        Mount {
-            host: Some(host.to_string()),
+        Mount::Bind {
+            host: host.to_string(),
             container: container.to_string(),
             mode,
         }
@@ -174,9 +174,9 @@ mod tests {
     fn environment_values_must_be_strings() {
         assert!(
             parse_str(
-                r#"[env]
+                r"[env]
 PORT = 8080
-"#,
+",
                 Path::new("/cfg.toml")
             )
             .is_err()
@@ -390,10 +390,11 @@ ONLY_CONFIG = "1"
 
         let loaded = load(&options, &ctx).expect("load configs");
 
-        assert_eq!(
-            loaded.mounts[0].host.as_deref(),
-            Some(ctx.cwd().join("data").to_string_lossy().as_ref())
-        );
+        let Mount::Bind { host, .. } = &loaded.mounts[0] else {
+            panic!("expected a bind mount");
+        };
+        let expected = ctx.cwd().join("data");
+        assert_eq!(host, &expected.to_string_lossy().into_owned());
     }
 
     #[test]

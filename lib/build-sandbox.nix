@@ -36,7 +36,7 @@ let
     values:
     lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") values;
   shellExe = lib.getExe interactiveShell;
-  enter = pkgs.writeShellScript "podman-nix-dev-enter" ''
+  enter = pkgs.writeShellScript "nwrap-enter" ''
     set -euo pipefail
     ${builtins.concatStringsSep "\n" (exports customEnv)}
     ${builtins.concatStringsSep "\n" (exports fixedEnv)}
@@ -44,7 +44,7 @@ let
   '';
 in
 pkgs.buildEnv {
-  name = "podman-nix-dev-sandbox-base";
+  name = "nwrap-sandbox-base";
   paths = [
     pkgs.bashInteractive
     pkgs.coreutils-full

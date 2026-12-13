@@ -1,5 +1,5 @@
 {
-  description = "podman-nix-dev sandbox launcher and Nix helper";
+  description = "nwrap: a bubblewrap sandbox launcher and Nix helper";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -40,7 +40,7 @@
       craneLib = (crane.mkLib pkgs).overrideToolchain (_: toolchain);
 
       commonArgs = {
-        pname = "podman-nix-dev";
+        pname = "nwrap";
         version = cargoToml.package.version;
         src = craneLib.cleanCargoSource ./.;
         strictDeps = true;
@@ -53,7 +53,7 @@
         commonArgs
         // {
           inherit cargoArtifacts;
-          meta.mainProgram = "podman-nix-dev";
+          meta.mainProgram = "nwrap";
         }
       );
 
@@ -78,6 +78,7 @@
 
       devShells.${system}.default = craneLib.devShell {
         packages = with pkgs; [
+          bubblewrap
           just
         ];
       };

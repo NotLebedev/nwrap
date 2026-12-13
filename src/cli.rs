@@ -13,11 +13,11 @@ use crate::error::{Error, Result};
 #[command(
     name = "nwrap",
     version,
-    about = "Create an isolated environment for your agents with nix and podman",
+    about = "Create an isolated environment for your agents with nix and bubblewrap",
     long_about = None
 )]
 pub struct Options {
-    /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:ro|rw] for an anonymous
+    /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:rw] for an anonymous
     /// volume; repeatable
     #[arg(long = "mount", value_name = "SPEC")]
     pub mounts: Vec<String>,

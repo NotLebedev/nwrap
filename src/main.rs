@@ -1,7 +1,8 @@
-//! Launcher for the Podman/Nix sandbox: parses the CLI and the config files,
-//! resolves them into a `Config`, builds the base profile, and runs podman with
-//! the resolved arguments.
+//! Launcher for the bubblewrap/Nix sandbox: parses the CLI and the config
+//! files, resolves them into a `Config`, builds the base profile, and runs
+//! `bwrap` with the resolved arguments.
 
+mod bwrap;
 mod cli;
 mod config;
 mod envs;
@@ -10,7 +11,6 @@ mod home;
 mod mount;
 mod nix;
 mod paths;
-mod podman;
 mod signal;
 
 use std::fs;
@@ -18,10 +18,10 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bwrap::Layout;
 use error::{Error, Result};
 use home::SandboxHome;
 use paths::PathContext;
-use podman::Layout;
 use signal::IgnoreSigint;
 
 fn main() -> ExitCode {
@@ -54,15 +54,17 @@ fn run() -> Result<ExitCode> {
         workspace: paths.cwd().to_path_buf(),
     };
 
-    let argv = podman::run_argv(&config, &layout, interactive);
+    let term = std::env::var("TERM").ok();
+    bwrap::ensure_mount_sources(&config)?;
+    let argv = bwrap::run_argv(&config, &layout, interactive, term.as_deref());
     // The guard is dropped before the home is cleaned up, so a second Ctrl-C
     // during cleanup behaves normally again.
     let _sigint = interactive.then(IgnoreSigint::install).transpose()?;
-    podman::run(&argv)?;
+    bwrap::run(&argv)?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// The base profile's `shell` is the default command inside the container.
+/// The base profile's `shell` is the default command inside the sandbox.
 fn resolve_shell(sandbox_base: &Path) -> Result<PathBuf> {
     let shell = sandbox_base.join("shell");
     fs::canonicalize(&shell).map_err(|error| {

@@ -5,7 +5,7 @@
 //! directory. `~` is never expanded here; the shell must have expanded it first.
 //! Config files only accept absolute paths: `~` and relative paths are rejected
 //! because they must not depend on the user or working directory.
-//! Symlinks and `..` are left alone: podman and the kernel resolve those, and
+//! Symlinks and `..` are left alone: `bwrap` and the kernel resolve those, and
 //! rewriting them would produce mount strings that no longer match what the
 //! user typed.
 

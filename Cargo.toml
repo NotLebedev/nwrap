@@ -1,9 +1,9 @@
 [package]
-name = "podman-nix-dev"
+name = "nwrap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Run commands in a Nix-enabled, disposable-home Podman sandbox"
+description = "Run commands in a Nix-enabled, disposable-home bubblewrap sandbox"
 publish = false
 
 

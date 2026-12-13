@@ -1,7 +1,7 @@
-//! Environment variables handed to the container.
+//! Environment variables handed to the sandbox.
 //!
 //! Config files carry a table, the command line carries `KEY=VALUE`, and both
-//! end up as `(key, value)` pairs in the order podman should see them.
+//! end up as `(key, value)` pairs in the order `bwrap` should see them.
 
 use crate::error::{Error, Result};
 

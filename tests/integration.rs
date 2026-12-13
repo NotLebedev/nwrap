@@ -1,12 +1,12 @@
 //! End-to-end tests.
 //!
 //! The fast tests run everywhere. The rest are `#[ignore]`d because they need
-//! rootless Podman, a store-based `nix` with a running daemon, and `x86_64`; run
+//! bubblewrap, a store-based `nix` with a running daemon, and `x86_64`; run
 //! them with `just test-integration`. When a prerequisite is missing they print
 //! a SKIP line and pass, so a host without the sandbox can still run the suite.
 //!
 //! Every test sets up a directory, runs the launcher the way a user would, and
-//! checks what the container saw. Fixtures live in `tests/fixtures`; see
+//! checks what the sandbox saw. Fixtures live in `tests/fixtures`; see
 //! `tests/fixtures/README.md` for what each one is.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -20,13 +20,11 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use tempfile::{TempDir, tempdir};
 
-/// The image is a constant, not an option: this is what the launcher runs.
-const IMAGE: &str = "podman-nix-dev";
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
 static SANDBOX: OnceLock<Option<Sandbox>> = OnceLock::new();
-/// Podman and `nix build` share the image tag and the base profile out-link, so
-/// runs are serialized instead of racing.
+/// `bwrap` and `nix build` share the base profile out-link, so runs are
+/// serialized instead of racing.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
@@ -45,7 +43,7 @@ fn host_nix_outside_the_store_is_rejected() {
         .env("PATH", bin.path())
         .args(["--no-config", "--", "true"])
         .output()
-        .expect("run podman-nix-dev");
+        .expect("run nwrap");
 
     assert_eq!(out.status.code(), Some(127), "{}", stderr(&out));
     assert!(
@@ -64,7 +62,7 @@ fn unknown_config_keys_are_rejected() {
     let out = Command::new(bin_path())
         .args(["--config", path_str(&config), "--", "true"])
         .output()
-        .expect("run podman-nix-dev");
+        .expect("run nwrap");
 
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
@@ -79,7 +77,7 @@ fn unknown_config_keys_are_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn nix_daemon_is_reachable_from_inside() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -99,7 +97,7 @@ fn nix_daemon_is_reachable_from_inside() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn base_profile_supplies_tools_and_environment() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -124,7 +122,7 @@ fn base_profile_supplies_tools_and_environment() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn base_profile_shell_is_the_configured_interpreter() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -206,7 +204,7 @@ fn build_sandbox_adds_packages_and_environment() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn command_arguments_and_exit_code_are_preserved() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -234,7 +232,7 @@ fn command_arguments_and_exit_code_are_preserved() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn files_written_in_the_workspace_belong_to_the_user() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -261,7 +259,7 @@ fn files_written_in_the_workspace_belong_to_the_user() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn mount_flag_adds_a_read_write_mount() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -291,7 +289,7 @@ fn mount_flag_adds_a_read_write_mount() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn mount_flag_can_mount_read_only() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -318,7 +316,54 @@ fn mount_flag_can_mount_read_only() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn anonymous_mount_is_an_empty_writable_directory() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &[
+            "--no-config",
+            "--mount",
+            "/scratch",
+            "--",
+            "sh",
+            "-c",
+            r#"test -z "$(ls -A /scratch)" && touch /scratch/file"#,
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn anonymous_mounts_reject_read_only() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &["--no-config", "--mount", "/scratch:ro", "--", "true"],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("cannot be read-only"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn environment_flag_sets_a_variable() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -348,7 +393,7 @@ fn environment_flag_sets_a_variable() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn config_flag_uses_the_given_file() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -384,7 +429,7 @@ fn config_flag_uses_the_given_file() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn user_config_is_discovered() {
     let Some(_sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -411,7 +456,7 @@ fn user_config_is_discovered() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn project_config_overrides_the_user_config() {
     let Some(_sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -438,7 +483,7 @@ fn project_config_overrides_the_user_config() {
 }
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn no_config_ignores_discovered_config() {
     let Some(_sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -478,7 +523,7 @@ fn no_config_ignores_discovered_config() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs rootless podman, a store-based nix with a running daemon, and x86_64"]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn sandbox_home_is_removed_after_the_run() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
@@ -495,7 +540,7 @@ fn sandbox_home_is_removed_after_the_run() {
         .flatten()
     {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with("podman-nix-dev-home.") {
+        if name.to_string_lossy().starts_with("nwrap-home.") {
             leftovers.push(name);
         }
     }
@@ -513,9 +558,8 @@ fn sandbox_home_is_removed_after_the_run() {
 // Harness
 // ---------------------------------------------------------------------------
 
-/// One shared sandbox: a private HOME holding only the tools flake fixture, the
-/// image rebuilt from the current Containerfile, and a warm base profile so the
-/// individual tests stay cheap.
+/// One shared sandbox: a private HOME holding only the tools flake fixture and
+/// a warm base profile so the individual tests stay cheap.
 struct Sandbox {
     _root: TempDir,
     home: PathBuf,
@@ -528,17 +572,6 @@ impl Sandbox {
         copy_text_tree(
             &fixture("home/.config/nwrap/tools"),
             &home.join(".config/nwrap/tools"),
-        );
-
-        // Rebuild every run so a stale tag cannot hide a Containerfile change.
-        let image = Command::new("podman")
-            .args(["build", "--quiet", "--tag", IMAGE, REPO])
-            .output()
-            .expect("run podman build");
-        assert!(
-            image.status.success(),
-            "podman build failed: {}",
-            stderr(&image)
         );
 
         let sandbox = Self { _root: root, home };
@@ -563,7 +596,7 @@ fn run_with_home(home: &Path, cwd: &Path, tmp: &Path, args: &[&str]) -> Output {
     launcher(home, cwd, tmp)
         .args(args)
         .output()
-        .expect("run podman-nix-dev")
+        .expect("run nwrap")
 }
 
 fn sandbox() -> Option<&'static Sandbox> {
@@ -581,9 +614,9 @@ fn sandbox() -> Option<&'static Sandbox> {
 
 fn gate() -> Option<String> {
     nix_gate().or_else(|| {
-        which("podman")
+        which("bwrap")
             .is_none()
-            .then(|| "podman not found on PATH".to_owned())
+            .then(|| "bwrap not found on PATH".to_owned())
     })
 }
 
@@ -669,7 +702,7 @@ fn path_str(path: &Path) -> &str {
 }
 
 fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_podman-nix-dev"))
+    PathBuf::from(env!("CARGO_BIN_EXE_nwrap"))
 }
 
 fn serialize() -> MutexGuard<'static, ()> {

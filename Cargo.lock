@@ -184,6 +184,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "nwrap"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "signal-hook",
+ "tempfile",
+ "toml",
+ "xdg",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -194,18 +206,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "podman-nix-dev"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde",
- "signal-hook",
- "tempfile",
- "toml",
- "xdg",
-]
 
 [[package]]
 name = "proc-macro2"

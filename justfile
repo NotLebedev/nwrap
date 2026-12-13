@@ -37,7 +37,7 @@ nix-check:
 nix-build:
     nix build .#packages.x86_64-linux.default
 
-# End-to-end tests: rootless podman, a store-based nix with a running daemon.
+# End-to-end tests: bubblewrap, a store-based nix with a running daemon.
 # They skip themselves when a prerequisite is missing.
 test-integration:
     cargo test --test integration -- --ignored

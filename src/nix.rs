@@ -14,9 +14,9 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::bwrap::DAEMON_SOCKET;
 use crate::error::{Error, Result, status_code};
 use crate::paths::PathContext;
-use crate::podman::DAEMON_SOCKET;
 
 const STORE: &str = "/nix/store";
 

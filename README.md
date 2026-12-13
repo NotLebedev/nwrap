@@ -1,29 +1,26 @@
-# podman-nix-dev
+# nwrap
 
 A Rust launcher for running commands inside a small, disposable, rootless
-Podman container. The container shares the host Nix store and daemon. A fixed
+[bubblewrap] sandbox. The sandbox shares the host Nix store and daemon. A fixed
 user tools flake provides its runtime, tools, certificates, and default
 interactive shell. Project dev shells are opt-in: run `nix develop` explicitly
-inside the container when you want one.
+inside the sandbox when you want one.
+
+[bubblewrap]: https://github.com/containers/bubblewrap
 
 ## Build
 
 ```sh
-nix build            # ./result/bin/podman-nix-dev (LTO, stripped)
+nix build            # ./result/bin/nwrap (LTO, stripped)
 cargo build          # while working on the code
 ```
 
 ## Fixed base
 
-Build the repository image once (the launcher never builds it):
-
-```sh
-podman build -t podman-nix-dev .
-```
-
-The image is always `podman-nix-dev` and is intentionally `FROM scratch`; there
-is no image option, environment variable, or config key for it. At start-up the
-launcher builds this host flake:
+`bwrap` starts with an empty, writable tmpfs as its root, which plays the role
+of the old `FROM scratch` image. Everything the sandbox sees is bind-mounted in
+by the launcher; nothing is stored in an image and there is no image option. At
+start-up the launcher builds this host flake:
 
 ```text
 $XDG_CONFIG_HOME/nwrap/tools#sandboxBase
@@ -37,7 +34,7 @@ flake must expose `packages.<system>.sandboxBase` with:
 
 - `bin/` — tools added to `PATH` and mounted at `/bin` and `/usr/bin`;
 - `etc/ssl/certs/` — the CA certificates, mounted at `/etc/ssl/certs`;
-- executable `enter` — the container entrypoint;
+- executable `enter` — the sandbox entrypoint;
 - executable `shell` — the selected interactive shell, used if no command is given.
 
 This repository exposes `lib.buildSandbox` for creating that profile. It owns
@@ -84,54 +81,85 @@ the selected executable is linked as `$out/shell`. Callers provide only extra
   working directory.
 - `/nix/store` and `/nix/var/nix/daemon-socket` are mounted read-only. The
   host's store-provided `nix` is on `PATH`, with `NIX_REMOTE=daemon`.
-- A fresh host temporary directory is mounted as `/home/nixdev`; `/tmp` is a
-  writable `tmpfs`. The disposable home is deleted after every run, including
-  root-owned leftovers, via `podman unshare`.
-- `--userns=keep-id` keeps files written to the project owned by the host user.
+- A fresh host temporary directory is mounted as `/home/nixdev`. The disposable
+  home is deleted after every run.
+- `--unshare-user` keeps the invoking uid inside, so files written to the
+  project belong to the host user.
+- `--unshare-pid` and `--die-with-parent` give the payload its own process
+  namespace and stop it when the launcher dies. Networking stays shared.
 - The entrypoint runs once, then `exec`s the requested command (or the selected
   shell) to preserve arguments, signals, and exit status.
-- `-it` is used only when both stdin and stdout are terminals; the launcher
-  survives Ctrl-C to clean up afterwards.
-- The base environment is applied last, so mounts, config, and `--env` cannot
+- `TERM` is forwarded only when both stdin and stdout are terminals; the
+  launcher survives Ctrl-C to clean up afterwards.
+- The environment is cleared with `--clearenv` and rebuilt: config and `--env`
+  values first, then the base values, so mounts, config, and `--env` cannot
   repoint `TMPDIR`, the CA bundle, `HOME`, `PATH`, or the nix daemon settings.
+
+### What is mounted
+
+The sandbox root is a new tmpfs; every other path is assembled from the host or
+the base profile. The entrypoint only sets environment variables, then `exec`s
+the command — it creates no files or symlinks.
+
+| Path | Source | Access | Decided by |
+|---|---|---|---|
+| `/` | new empty tmpfs | rw | launcher |
+| `/proc` | procfs | — | launcher |
+| `/dev` | devtmpfs, includes `/dev/shm` | — | launcher |
+| `/tmp` | plain directory in the root tmpfs | rw | launcher |
+| `/workspace` | current host directory | rw | launcher |
+| `/nix/store` | host store | ro | launcher |
+| `/nix/var/nix/daemon-socket` | host daemon socket | ro | launcher |
+| `/home/nixdev` | fresh host temporary directory | rw | launcher |
+| `/bin`, `/usr/bin` | base profile `bin/` | ro | launcher |
+| `/etc/ssl/certs` | base profile `etc/ssl/certs` | ro | launcher |
+| `/etc/hosts`, `/etc/resolv.conf` | host files, when they exist | ro | launcher |
+| user mounts | host directory (rw/ro), or an empty directory (rw) | rw/ro | config, `--mount` |
+
+`/usr/bin` matters even though it is not on `PATH`: it makes `#!/usr/bin/env`
+scripts work. `PATH` contains only the store-provided `nix` and the base
+profile's `bin`; FHS directories such as `/usr/local/bin` or `/usr/sbin` do not
+exist in the empty root, so they are not listed.
 
 ## Usage
 
 Run from the project directory you want mounted at `/workspace`. Everything
-after `--` is executed directly in the container; with no command the
-configured interactive shell starts:
+after `--` is executed directly in the sandbox; with no command the configured
+interactive shell starts:
 
 ```sh
 # Open the configured interactive shell
-podman-nix-dev
+nwrap
 
 # Run commands directly, preserving arguments
-podman-nix-dev -- git status
-podman-nix-dev -- sh -c 'echo "args with spaces survive"'
-podman-nix-dev -- pi --version
+nwrap -- git status
+nwrap -- sh -c 'echo "args with spaces survive"'
+nwrap -- pi --version
 
 # Opt into this project's devShell explicitly
-podman-nix-dev -- nix develop --command sh -c 'echo in devShell'
+nwrap -- nix develop --command sh -c 'echo in devShell'
 
 # Project-specific mounts and environment values
-podman-nix-dev --mount "$HOME/.pi:/home/nixdev/.pi" --mount '/tmp/cache:/cache:ro' \
+nwrap --mount "$HOME/.pi:/home/nixdev/.pi" --mount '/tmp/cache:/cache:ro' \
   --env EDITOR=vim -- env
 ```
 
 | Option | Meaning |
 |---|---|
-| `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:ro\|rw]` for an anonymous volume |
+| `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:rw]` for an anonymous volume |
 | `--env <KEY=VALUE>` | Extra environment value, repeatable |
 | `--config <PATH>` | Use this TOML file instead of the discovered ones |
 | `--no-config` | Ignore user and project config; the fixed base still loads |
-| `-- <COMMAND>...` | Command to run in the container (default: the base shell) |
+| `-- <COMMAND>...` | Command to run in the sandbox (default: the base shell) |
 
 On the command line, a mount host may be relative; it is resolved against the
 working directory. In config files hosts must be absolute. Container paths are
 always absolute, a container path may not contain `:`, and an anonymous volume
 needs an absolute container path. `~` is never expanded by the launcher: it is
 a shell feature, so write `"$HOME/..."` or let the shell expand an unquoted
-`~`. A missing host path is left to Podman, which creates it.
+`~`. A missing host path is created by the launcher before the run. An anonymous
+volume (`CONTAINER`, optionally `:rw`) is an empty writable directory; `:ro` is
+rejected because it would be an empty read-only directory with no purpose.
 
 ## Configuration
 
@@ -183,6 +211,10 @@ Refresh the input, then retry:
 cd ~/.config/nwrap/tools && nix flake lock --update-input sandboxLib
 ```
 
+The launcher needs `bwrap` on `PATH`. It is provided by the `flake.nix`
+devShell and must be installed alongside the package when the binary is
+deployed on its own.
+
 ## Tests
 
 ```sh
@@ -190,7 +222,7 @@ just test              # unit tests + the fast launcher tests
 just test-integration  # the end-to-end sandbox tests
 ```
 
-Unit tests cover mount/config/env parsing, config resolution, the podman argv,
+Unit tests cover mount/config/env parsing, config resolution, the bwrap argv,
 and nix discovery. `tests/integration.rs` adds two fast process-level tests
 (missing store `nix`, strict config) plus end-to-end tests: daemon access, the
 base profile's tools and shell, user-owned files, argument and exit-status
@@ -198,21 +230,19 @@ fidelity, `--mount` (read-write and read-only), `--env`, the config sources,
 `--no-config`, home cleanup, and `buildSandbox` itself.
 
 The end-to-end tests are `#[ignore]`d and print a `SKIP:` line unless the host
-has rootless Podman, a store-based `nix` with a running daemon, and `x86_64`.
+has `bwrap`, a store-based `nix` with a running daemon, and `x86_64`.
 Fixtures live in `tests/fixtures` (see its `README.md`): `home/` is a mocked
 `$HOME` holding the tools flake and a user `config.toml`, `build-sandbox/` is a
 flake calling `lib.buildSandbox`, and `mount/` is a directory the mount tests
-bind into the container. Each test run builds the image from the current
-`Containerfile` and evaluates
-the base profile against the working tree, so neither a stale image tag nor a
-stale `sandboxLib` pin can hide a change: fixture flakes take `@SANDBOX_LIB@`
-substituted with this checkout, and `buildSandbox` is built with
-`--no-write-lock-file --override-input sandboxLib path:<checkout>`.
+bind into the sandbox. Each test run evaluates the base profile against the
+working tree, so a stale `sandboxLib` pin cannot hide a change: fixture flakes
+take `@SANDBOX_LIB@` substituted with this checkout, and `buildSandbox` is
+built with `--no-write-lock-file --override-input sandboxLib path:<checkout>`.
 
 ## Development
 
-`nix develop` provides the Rust toolchain and `just`; `nix` and `podman` come
-from the host `PATH`, as they do for the launcher itself. `just check`
+`nix develop` provides the Rust toolchain, `bwrap`, and `just`; `nix` comes
+from the host `PATH`, as it does for the launcher itself. `just check`
 runs formatting, Clippy (`-D warnings`), and the tests; `just nix-check` runs
 the same gates through the flake, and `just nix-build` builds the release
 binary.

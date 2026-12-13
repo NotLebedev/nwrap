@@ -1,4 +1,4 @@
-//! Mount specifications: `HOST:CONTAINER[:ro|rw]` or `CONTAINER[:ro|rw]` for an
+//! Mount specifications: `HOST:CONTAINER[:ro|rw]`, or `CONTAINER[:rw]` for an
 //! anonymous volume.
 //!
 //! Container paths are always absolute and may not contain colons. Host paths
@@ -8,6 +8,8 @@
 //! must have expanded it before the launcher sees the argument.
 //!
 //! The last field is only treated as a mode when it is exactly `ro` or `rw`.
+//! An anonymous volume is an empty writable directory, so `CONTAINER:ro` is
+//! rejected: there is no meaningful read-only empty directory.
 
 use std::path::Path;
 
@@ -36,12 +38,17 @@ impl fmt::Display for Mode {
     }
 }
 
-/// A parsed mount. `host` keeps the resolved absolute path.
+/// A parsed mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mount {
-    pub host: Option<String>,
-    pub container: String,
-    pub mode: Mode,
+pub enum Mount {
+    /// `HOST:CONTAINER[:ro|rw]`; `host` keeps the resolved absolute path.
+    Bind {
+        host: String,
+        container: String,
+        mode: Mode,
+    },
+    /// `CONTAINER[:rw]`: an empty writable directory created in the sandbox.
+    Anonymous { container: String },
 }
 
 fn resolve_host(host: &str, spec: &str, relative_base: Option<&Path>) -> Result<String> {
@@ -104,11 +111,12 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
     match body {
         [container] => {
             let container = parse_container_path(container, spec)?;
-            Ok(Mount {
-                host: None,
-                container,
-                mode,
-            })
+            if mode == Mode::ReadOnly {
+                return Err(Error::new(format!(
+                    "anonymous volume in mount spec ({spec}) cannot be read-only; give a host path"
+                )));
+            }
+            Ok(Mount::Anonymous { container })
         }
         [host, container] => {
             if host.is_empty() {
@@ -118,8 +126,8 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
             }
             let host = resolve_host(host, spec, relative_base)?;
             let container = parse_container_path(container, spec)?;
-            Ok(Mount {
-                host: Some(host),
+            Ok(Mount::Bind {
+                host,
                 container,
                 mode,
             })
@@ -132,7 +140,7 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
     use super::*;
 
@@ -144,15 +152,19 @@ mod tests {
         parse_spec(spec, Some(Path::new(base))).expect("spec should parse")
     }
 
+    fn bind(host: &str, container: &str, mode: Mode) -> Mount {
+        Mount::Bind {
+            host: host.to_string(),
+            container: container.to_string(),
+            mode,
+        }
+    }
+
     #[test]
     fn host_and_container_default_to_read_write() {
         assert_eq!(
             parsed("/home/nixdev/.pi:/home/nixdev/.pi"),
-            Mount {
-                host: Some("/home/nixdev/.pi".to_string()),
-                container: "/home/nixdev/.pi".to_string(),
-                mode: Mode::ReadWrite,
-            }
+            bind("/home/nixdev/.pi", "/home/nixdev/.pi", Mode::ReadWrite)
         );
     }
 
@@ -160,11 +172,7 @@ mod tests {
     fn explicit_read_only_mode() {
         assert_eq!(
             parsed("/data:/ro-view:ro"),
-            Mount {
-                host: Some("/data".to_string()),
-                container: "/ro-view".to_string(),
-                mode: Mode::ReadOnly,
-            }
+            bind("/data", "/ro-view", Mode::ReadOnly)
         );
     }
 
@@ -184,12 +192,21 @@ mod tests {
     #[test]
     fn absolute_anonymous_volume() {
         assert_eq!(
-            parsed("/tmpvol:ro"),
-            Mount {
-                host: None,
+            parsed("/tmpvol"),
+            Mount::Anonymous {
                 container: "/tmpvol".to_string(),
-                mode: Mode::ReadOnly,
             }
+        );
+    }
+
+    #[test]
+    fn read_only_anonymous_volumes_are_rejected() {
+        let error = parse_spec("/tmpvol:ro", None);
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("cannot be read-only")),
+            "unexpected result: {error:?}"
         );
     }
 
@@ -218,14 +235,15 @@ mod tests {
 
     #[test]
     fn relative_hosts_are_resolved_against_the_base() {
-        assert_eq!(
-            parsed_from("data:/data", "/work").host.as_deref(),
-            Some("/work/data")
-        );
-        assert_eq!(
-            parsed_from("./data:/data", "/work").host.as_deref(),
-            Some("/work/./data")
-        );
+        let Mount::Bind { host, .. } = parsed_from("data:/data", "/work") else {
+            panic!("expected a bind mount")
+        };
+        assert_eq!(host, "/work/data");
+
+        let Mount::Bind { host, .. } = parsed_from("./data:/data", "/work") else {
+            panic!("expected a bind mount")
+        };
+        assert_eq!(host, "/work/./data");
     }
 
     #[test]
