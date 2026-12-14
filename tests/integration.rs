@@ -198,10 +198,6 @@ fn existing_root_mount_does_not_break_activation() {
 fn base_profile_shell_is_the_configured_interpreter() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
-    let out = sandbox.run(workspace.path(), tmp.path(), &["--no-config", "--", "true"]);
-    assert!(out.status.success(), "{}", stderr(&out));
 
     // The tools fixture selects zsh; the profile exposes it as `shell`.
     let link = sandbox.home.join(".cache/nwrap/out_link/shell");

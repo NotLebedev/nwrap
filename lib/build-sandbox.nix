@@ -37,27 +37,21 @@ let
     lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") values;
   shellExe = lib.getExe interactiveShell;
 
-  # Packages that ship an `activation` script get it run as sandbox root before
-  # the payload starts. Sorting by name keeps the order deterministic.
-  activationPackages = lib.sort (
-    left: right: left.name < right.name
-  ) (
-    builtins.filter (package: package ? activation && package.activation != null) packages
+  # Run package activation scripts in package-name order. Validate them while
+  # building the profile so malformed packages do not fail only at startup.
+  activationScripts = map (package: package.activation) (
+    lib.sort (left: right: left.name < right.name) (
+      builtins.filter (package: package ? activation && package.activation != null) packages
+    )
   );
-  activationLinks = lib.concatMapStringsSep "\n" (
-    package: ''
-      if [ ! -f "${package.activation}" ] || [ ! -x "${package.activation}" ]; then
-        echo "buildSandbox: activation ${package.name} must be an executable regular file" >&2
+  activationChecks = ''
+    for script in ${lib.escapeShellArgs activationScripts}; do
+      if [ ! -f "$script" ] || [ ! -x "$script" ]; then
+        echo "buildSandbox: activation $script must be an executable regular file" >&2
         exit 1
       fi
-      if [ -e "$out/share/nwrap/activate/${package.name}" ] || [ -L "$out/share/nwrap/activate/${package.name}" ]; then
-        echo "buildSandbox: two packages provide an activation script named ${package.name}" >&2
-        exit 1
-      fi
-      ln -s ${package.activation} "$out/share/nwrap/activate/${package.name}"
-    ''
-  ) activationPackages;
-
+    done
+  '';
   # Runs as container root without capabilities: make the profile's /etc entries
   # visible, provide the identity database the sandbox lacks, then run the
   # packages' activation scripts. It owns the tmpfs root, so it can write /etc
@@ -96,10 +90,7 @@ let
       printf 'root:x:0:\n%s:x:%s:\n' "''${NWRAP_USER:-nixdev}" "$NWRAP_GID" > /etc/group
     fi
 
-    for script in "$profile"/share/nwrap/activate/*; do
-      [ -x "$script" ] || continue
-      "$script"
-    done
+    ${lib.concatMapStringsSep "\n" lib.escapeShellArg activationScripts}
   '';
 
   # Starts as root and leaves as the invoking user: the payload must never hold
@@ -155,8 +146,7 @@ let
       "/etc"
     ];
     postBuild = ''
-      mkdir -p "$out/share/nwrap/activate"
-      ${activationLinks}
+      ${activationChecks}
       install -m755 ${activate} "$out/activate"
       install -m755 ${entry} "$out/entry"
       install -m755 ${enter} "$out/enter"

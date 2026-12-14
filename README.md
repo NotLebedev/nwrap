@@ -40,9 +40,6 @@ flake must expose `packages.<system>.sandboxBase` with:
   payload as the invoking user;
 - executable `shell` — the selected interactive shell, used if no command is
   given;
-- `share/nwrap/activate/<name>` — activation scripts contributed by packages
-  that declare an `activation` attribute; they run as sandbox root without
-  capabilities, before the payload.
 
 This repository exposes `lib.buildSandbox` for creating that profile. It owns
 the common runtime packages, CA setup, activation, entrypoint, and shell link.
@@ -82,11 +79,11 @@ the selected executable is linked as `$out/shell`. Callers provide only extra
 `flake.lock` so tools do not drift. The built profile is retained through
 `$XDG_CACHE_HOME/nwrap/out_link` (`~/.cache/nwrap/out_link` by default).
 
-A package may carry an `activation` attribute pointing at a script. It is linked
-into the profile's `share/nwrap/activate/`; the entrypoint runs it as sandbox
-root before the payload. Activation runs with a fixed environment (`PATH` from
-  the profile, `HOME=/root`) and zero capabilities, sees nothing of the
-  configured environment, and writes its output to stderr.
+A package may carry an `activation` attribute pointing at a script. The activation
+phase runs these scripts in package-name order as sandbox root before the payload.
+It has a fixed environment (`PATH` from the profile, `HOME=/root`) and zero
+capabilities, sees nothing of the configured environment, and writes its output to
+stderr.
 
 ## Runtime
 

@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::error::{Error, Result, status_code};
 use crate::mount::{Mode, Mount};
 use crate::userns::Identity;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,7 +133,7 @@ fn mount_args(mount: &Mount) -> Vec<String> {
 /// Bubblewrap creates missing mount destinations itself, but as sandbox root
 /// and with modes the unprivileged payload cannot traverse. Creating the
 /// parents explicitly keeps nested destinations usable.
-fn nesting_dirs(container: &str, known: &mut Vec<String>) -> Vec<String> {
+fn nesting_dirs(container: &str, known: &mut HashSet<String>) -> Vec<String> {
     let mut args = Vec::new();
     let parts: Vec<&str> = container
         .split('/')
@@ -142,11 +143,9 @@ fn nesting_dirs(container: &str, known: &mut Vec<String>) -> Vec<String> {
     for part in parts.iter().take(parts.len().saturating_sub(1)) {
         prefix.push('/');
         prefix.push_str(part);
-        if known.iter().any(|value| value == &prefix) {
-            continue;
+        if known.insert(prefix.clone()) {
+            args.extend(dir("1777", &prefix));
         }
-        args.extend(dir("1777", &prefix));
-        known.push(prefix.clone());
     }
     args
 }
@@ -213,7 +212,7 @@ pub fn run_argv(
     ));
     // Nested destinations need their parents before the bind is applied, so the
     // directories are tracked and emitted in mount order.
-    let mut known_dirs: Vec<String> = ["/tmp".to_string()]
+    let mut known_dirs: HashSet<String> = ["/tmp".to_string()]
         .into_iter()
         .chain(MOUNT_DIRS.iter().map(|path| (*path).to_string()))
         .collect();
@@ -226,13 +225,6 @@ pub fn run_argv(
     // and the launcher itself set reaches the payload.
     argv.push("--clearenv".to_string());
     for (key, value) in &config.env {
-        argv.extend(environment(key, value));
-    }
-    for (key, value) in [
-        ("NIX_REMOTE", "daemon"),
-        ("NIX_EXTRA_EXPERIMENTAL_FEATURES", "nix-command flakes"),
-        ("HOME", CONTAINER_HOME),
-    ] {
         argv.extend(environment(key, value));
     }
     // Read by the profile's `entry` script, which runs activation as root and
@@ -386,7 +378,6 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::mount::{Mode, Mount};
 
     const IDS: Identity = Identity {
         uid: 1000,
@@ -564,15 +555,6 @@ mod tests {
                 "--setenv",
                 "EDITOR",
                 "hx",
-                "--setenv",
-                "NIX_REMOTE",
-                "daemon",
-                "--setenv",
-                "NIX_EXTRA_EXPERIMENTAL_FEATURES",
-                "nix-command flakes",
-                "--setenv",
-                "HOME",
-                "/home/nixdev",
                 "--setenv",
                 "NWRAP_UID",
                 "1000",

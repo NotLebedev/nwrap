@@ -13,8 +13,6 @@
 
 use std::path::{Component, Path};
 
-use std::fmt;
-
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,22 +20,6 @@ pub enum Mode {
     ReadWrite,
     ReadOnly,
 }
-
-impl Mode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadWrite => "rw",
-            Self::ReadOnly => "ro",
-        }
-    }
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// A parsed mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mount {
