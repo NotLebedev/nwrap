@@ -47,7 +47,6 @@ fn run() -> Result<ExitCode> {
     // the comparatively slow profile build.
     let identity = userns::current()?;
     userns::ensure_helpers()?;
-    let subids = userns::subordinate(&identity)?;
 
     let sandbox_base = nix::build_base_profile(&paths)?;
     let shell = resolve_shell(&sandbox_base)?;
@@ -64,12 +63,12 @@ fn run() -> Result<ExitCode> {
 
     let term = std::env::var("TERM").ok();
     bwrap::ensure_mount_sources(&config)?;
-    bwrap::prepare_mount_dirs(&config, &layout)?;
+    bwrap::prepare_mount_destinations(&config, &layout)?;
     let argv = bwrap::run_argv(&config, &layout, &identity, interactive, term.as_deref());
     // The guard is dropped before the home is cleaned up, so a second Ctrl-C
     // during cleanup behaves normally again.
     let _sigint = interactive.then(IgnoreSigint::install).transpose()?;
-    bwrap::run(&layout, &identity, subids, &argv)?;
+    bwrap::run(&layout, &identity, &argv)?;
     Ok(ExitCode::SUCCESS)
 }
 

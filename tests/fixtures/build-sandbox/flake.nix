@@ -18,5 +18,13 @@
         packages = [ pkgs.hello ];
         env = { FIXTURE_BASE_ENV = "from-build-sandbox"; };
       };
+      packages.x86_64-linux.invalidActivation = sandboxLib.lib.buildSandbox {
+        inherit pkgs;
+        packages = [
+          (pkgs.hello // {
+            activation = pkgs.writeText "invalid-activation" "echo not executable";
+          })
+        ];
+      };
     };
 }

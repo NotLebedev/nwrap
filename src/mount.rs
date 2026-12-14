@@ -11,7 +11,7 @@
 //! An anonymous volume is an empty writable directory, so `CONTAINER:ro` is
 //! rejected: there is no meaningful read-only empty directory.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use std::fmt;
 
@@ -89,6 +89,14 @@ fn parse_container_path(container: &str, spec: &str) -> Result<String> {
     if !container.starts_with('/') {
         return Err(Error::new(format!(
             "non-absolute container path in mount spec ({spec})"
+        )));
+    }
+    if Path::new(container)
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(Error::new(format!(
+            "container path in mount spec ({spec}) may not contain `..`"
         )));
     }
     Ok(container.to_string())
@@ -232,6 +240,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parent_components_in_container_paths_are_rejected() {
+        for spec in ["/a:/workspace/../outside", "/cache/../outside"] {
+            let error = parse_spec(spec, None);
+            assert!(
+                error
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("may not contain `..`")),
+                "{spec:?}: unexpected result: {error:?}"
+            );
+        }
+    }
     #[test]
     fn relative_hosts_need_a_base() {
         for spec in ["data:/data", "./data:/data"] {

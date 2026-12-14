@@ -152,14 +152,45 @@ fn activation_runs_as_root_before_the_payload() {
         "grep -q \":x:$(id -u):$(id -g):\" /etc/passwd; ",
         "grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status; ",
         "grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; ",
+        "test -d /root; ",
+        "! touch /root/nwrap-probe 2>/dev/null; ",
         "! touch /etc/nwrap-probe 2>/dev/null"
     );
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--no-config", "--", "sh", "-c", probe],
-    );
+    // Restrictive host permissions must not leak into the generated /etc files.
+    let out = Command::new("sh")
+        .current_dir(workspace.path())
+        .env("HOME", &sandbox.home)
+        .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
+        .env("XDG_CACHE_HOME", sandbox.home.join(".cache"))
+        .env("TMPDIR", tmp.path())
+        .stdin(Stdio::null())
+        .args([
+            "-c",
+            "umask 077; exec \"$1\" --no-config -- sh -c \"$2\"",
+            "sh",
+        ])
+        .arg(bin_path())
+        .arg(probe)
+        .output()
+        .expect("run nwrap under umask 077");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn existing_root_mount_does_not_break_activation() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+    for mount in ["/root", "/root/cache"] {
+        let out = sandbox.run(
+            workspace.path(),
+            tmp.path(),
+            &["--no-config", "--mount", mount, "--", "true"],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
 }
 
 #[test]
@@ -238,6 +269,41 @@ fn build_sandbox_adds_packages_and_environment() {
         .output()
         .expect("run the entrypoint");
     assert_eq!(enter.status.code(), Some(0), "{}", stderr(&enter));
+}
+
+#[test]
+#[ignore = "needs a store-based nix with a running daemon, and x86_64"]
+fn non_executable_activation_is_a_build_error() {
+    if let Some(reason) = nix_gate() {
+        eprintln!("SKIP: {reason}");
+        return;
+    }
+    let _guard = serialize();
+    let build = Command::new("nix")
+        .args([
+            "build",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--no-link",
+            "--no-write-lock-file",
+            "--override-input",
+            "sandboxLib",
+        ])
+        .arg(format!("path:{REPO}"))
+        .arg(format!(
+            "path:{}#invalidActivation",
+            fixture("build-sandbox").display()
+        ))
+        .env("NIX_REMOTE", "daemon")
+        .output()
+        .expect("run nix build");
+
+    assert!(!build.status.success());
+    assert!(
+        stderr(&build).contains("must be an executable regular file"),
+        "{}",
+        stderr(&build)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +504,96 @@ fn anonymous_mounts_reject_read_only() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn anonymous_tmpfs_hides_the_host_directory() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+    let outer = tempdir().expect("outer source");
+    fs::create_dir(outer.path().join("scratch")).expect("create host scratch");
+    fs::write(outer.path().join("scratch/secret"), "host").expect("write host secret");
+    let outer_mount = format!("{}:/outer:ro", outer.path().display());
+    let shadowed = tempdir().expect("shadowed source");
+    let shadowed_mount = format!("{}:/outer/scratch/old", shadowed.path().display());
+    let file_dir = tempdir().expect("file source directory");
+    let file = file_dir.path().join("config");
+    fs::write(&file, "before").expect("write file source");
+    let file_mount = format!("{}:/outer/scratch/old/config", file.display());
+
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &[
+            "--no-config",
+            "--mount",
+            &outer_mount,
+            "--mount",
+            &shadowed_mount,
+            "--mount",
+            "/outer/scratch",
+            "--mount",
+            &file_mount,
+            "--",
+            "sh",
+            "-c",
+            r#"test ! -e /outer/scratch/secret && test "$(stat -c %a /outer/scratch)" = 1777 && touch /outer/scratch/new && printf after > /outer/scratch/old/config"#,
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!outer.path().join("scratch/new").exists());
+    assert!(!outer.path().join("scratch/old/config").exists());
+    assert!(!shadowed.path().join("config").exists());
+    assert_eq!(fs::read_to_string(file).expect("read file source"), "after");
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+    let outer = tempdir().expect("outer source");
+    let inner = tempdir().expect("inner source");
+    let file_dir = tempdir().expect("file source directory");
+    let file = file_dir.path().join("config");
+    fs::write(&file, "before").expect("write file source");
+    let outer_mount = format!("{}:/outer:ro", outer.path().display());
+    let inner_mount = format!("{}:/outer/inner", inner.path().display());
+    let file_mount = format!("{}:/outer/config", file.display());
+
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &[
+            "--no-config",
+            "--mount",
+            &outer_mount,
+            "--mount",
+            &inner_mount,
+            "--mount",
+            &file_mount,
+            "--",
+            "sh",
+            "-c",
+            "touch /outer/inner/new && printf after > /outer/config",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(inner.path().join("new").exists());
+    assert_eq!(fs::read_to_string(file).expect("read file source"), "after");
+    let owner = fs::metadata(workspace.path()).expect("workspace metadata");
+    for destination in [outer.path().join("inner"), outer.path().join("config")] {
+        let metadata = fs::metadata(&destination).expect("mount destination metadata");
+        assert_eq!(metadata.uid(), owner.uid());
+        assert_eq!(metadata.gid(), owner.gid());
+    }
 }
 
 #[test]

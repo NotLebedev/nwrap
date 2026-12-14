@@ -12,15 +12,14 @@
 //! inside the sandbox, and the payload later runs as the invoking user with no
 //! capabilities at all.
 
+use crate::config::Config;
+use crate::error::{Error, Result, status_code};
+use crate::mount::{Mode, Mount};
+use crate::userns::Identity;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use crate::config::Config;
-use crate::error::{Error, Result, status_code};
-use crate::mount::{Mode, Mount};
-use crate::userns::{Identity, SubIds};
 
 pub const CONTAINER_HOME: &str = "/home/nixdev";
 pub const DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket";
@@ -116,10 +115,15 @@ fn mount_args(mount: &Mount) -> Vec<String> {
             container,
             mode: Mode::ReadOnly,
         } => bind("--ro-bind", host, container).to_vec(),
-        // The root is already a writable tmpfs, so an anonymous volume is just
-        // an empty directory. It belongs to sandbox root, so it is world
-        // writable like `/tmp`; otherwise the payload could not use it.
-        Mount::Anonymous { container } => dir("1777", container).to_vec(),
+        // A real tmpfs stays empty and writable even when its parent is a host
+        // bind. `--perms` also applies to the root of the mounted tmpfs.
+        Mount::Anonymous { container } => [
+            "--perms".to_string(),
+            "1777".to_string(),
+            "--tmpfs".to_string(),
+            container.clone(),
+        ]
+        .to_vec(),
     }
 }
 
@@ -257,13 +261,13 @@ pub fn run_argv(
 }
 
 /// `unshare` arguments that create the namespace and map the two identities.
-fn user_namespace_args(ids: &Identity, subids: SubIds) -> Vec<String> {
+/// Automatic mappings let util-linux/libsubid handle named, numeric, and NSS
+/// subordinate-ID configurations. Explicit mappings preserve the invoking IDs.
+fn user_namespace_args(ids: &Identity) -> Vec<String> {
     [
-        "--user".to_string(),
-        format!("--map-users=0:{}:1", subids.uid),
-        format!("--map-users={}:{}:1", ids.uid, ids.uid),
-        format!("--map-groups=0:{}:1", subids.gid),
-        format!("--map-groups={}:{}:1", ids.gid, ids.gid),
+        "--map-auto".to_string(),
+        format!("--map-user={}", ids.uid),
+        format!("--map-group={}", ids.gid),
         // Enter as container root so the `entry` script can activate.
         "--setuid=0".to_string(),
         "--setgid=0".to_string(),
@@ -294,45 +298,75 @@ pub fn ensure_mount_sources(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Create a mount destination's parents inside the host-backed mount they land
-/// in, as the invoking user. Bubblewrap would otherwise create them as sandbox
-/// root, leaving the host directories owned by the subordinate ID.
-pub fn prepare_mount_dirs(config: &Config, layout: &Layout) -> Result<()> {
-    // Container prefix -> host directory, in the order the mounts are applied.
+/// Create host-backed mount destinations as the invoking user. Bubblewrap would
+/// otherwise create them as sandbox root, fail beneath read-only binds, and
+/// leave host files and directories owned by the subordinate ID.
+pub fn prepare_mount_destinations(config: &Config, layout: &Layout) -> Result<()> {
+    // Container prefix -> host directory. Anonymous tmpfs mounts have no host
+    // base, so they shadow outer host mappings for all subsequent destinations.
     let mut bases = vec![
-        (CONTAINER_HOME.to_string(), layout.sandbox_home.clone()),
-        (WORKSPACE.to_string(), layout.workspace.clone()),
+        (
+            CONTAINER_HOME.to_string(),
+            Some(layout.sandbox_home.clone()),
+        ),
+        (WORKSPACE.to_string(), Some(layout.workspace.clone())),
     ];
     for mount in &config.mounts {
-        let container = mount.container();
-        if let Some(parent) = Path::new(container).parent()
-            && let Some((base, host_base)) = bases
-                .iter()
-                .filter(|(base, _)| parent.starts_with(base))
-                .max_by_key(|(base, _)| base.len())
+        let container = Path::new(mount.container());
+        if let Some((base, host_base)) = bases
+            .iter()
+            .filter(|(base, _)| container.starts_with(base))
+            .max_by_key(|(base, _)| base.len())
+            && let Some(host_base) = host_base
         {
-            let relative = parent.strip_prefix(base).unwrap_or(Path::new(""));
+            let relative = container.strip_prefix(base).unwrap_or(Path::new(""));
             let host = host_base.join(relative);
-            if !host.exists() {
-                fs::create_dir_all(&host).map_err(|error| {
-                    Error::from_io(
-                        &format!("cannot create mount destination {}", host.display()),
-                        &error,
-                    )
-                })?;
-            }
+            let directory = match mount {
+                Mount::Bind { host: source, .. } => Path::new(source).is_dir(),
+                Mount::Anonymous { .. } => true,
+            };
+            create_mount_destination(&host, directory)?;
         }
-        if let Mount::Bind { host, .. } = mount {
-            bases.push((container.to_string(), PathBuf::from(host)));
-        }
+        let host_base = match mount {
+            Mount::Bind { host, .. } => Some(PathBuf::from(host)),
+            Mount::Anonymous { .. } => None,
+        };
+        // A later outer mount hides both its predecessors and any nested mounts.
+        bases.retain(|(base, _)| !Path::new(base).starts_with(container));
+        bases.push((mount.container().to_string(), host_base));
     }
     Ok(())
 }
 
+fn create_mount_destination(host: &Path, directory: bool) -> Result<()> {
+    let result = if directory {
+        fs::create_dir_all(host)
+    } else if host.exists() {
+        Ok(())
+    } else {
+        host.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(host)
+                    .map(|_| ())
+            })
+    };
+    result.map_err(|error| {
+        Error::from_io(
+            &format!("cannot create mount destination {}", host.display()),
+            &error,
+        )
+    })
+}
+
 /// Run `bwrap` inside the prepared user namespace.
-pub fn run(layout: &Layout, ids: &Identity, subids: SubIds, argv: &[String]) -> Result<()> {
+pub fn run(layout: &Layout, ids: &Identity, argv: &[String]) -> Result<()> {
     let mut command = Command::new(layout.sandbox_base.join("bin/unshare"));
-    command.args(user_namespace_args(ids, subids));
+    command.args(user_namespace_args(ids));
     command.arg(layout.sandbox_base.join("bin/bwrap"));
     command.args(argv);
 
@@ -358,10 +392,6 @@ mod tests {
         uid: 1000,
         gid: 100,
         name: String::new(),
-    };
-    const SUBIDS: SubIds = SubIds {
-        uid: 100_000,
-        gid: 100_000,
     };
 
     fn layout() -> Layout {
@@ -528,7 +558,7 @@ mod tests {
                 "/scratch",
                 "--perms",
                 "1777",
-                "--dir",
+                "--tmpfs",
                 "/cache",
                 "--clearenv",
                 "--setenv",
@@ -566,13 +596,11 @@ mod tests {
     #[test]
     fn the_user_namespace_maps_container_root_and_the_user() {
         assert_eq!(
-            user_namespace_args(&IDS, SUBIDS),
+            user_namespace_args(&IDS),
             vec![
-                "--user",
-                "--map-users=0:100000:1",
-                "--map-users=1000:1000:1",
-                "--map-groups=0:100000:1",
-                "--map-groups=100:100:1",
+                "--map-auto",
+                "--map-user=1000",
+                "--map-group=100",
                 "--setuid=0",
                 "--setgid=0",
                 "--",
