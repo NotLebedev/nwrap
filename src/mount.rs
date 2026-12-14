@@ -51,6 +51,15 @@ pub enum Mount {
     Anonymous { container: String },
 }
 
+impl Mount {
+    /// Where the mount appears inside the sandbox.
+    pub fn container(&self) -> &str {
+        match self {
+            Self::Bind { container, .. } | Self::Anonymous { container } => container,
+        }
+    }
+}
+
 fn resolve_host(host: &str, spec: &str, relative_base: Option<&Path>) -> Result<String> {
     if host.starts_with('~') {
         return Err(Error::new(format!(

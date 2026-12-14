@@ -37,10 +37,12 @@ pub struct Config {
 }
 
 impl Config {
-    fn add_env(&mut self, (key, value): (String, String)) {
+    fn add_env(&mut self, (key, value): (String, String)) -> Result<()> {
+        envs::validate(&key)?;
         if let Some(old) = self.env.insert(key.clone(), value.clone()) {
             eprintln!("environment variable {key} overridden {old} -> {value}");
         }
+        Ok(())
     }
 
     fn merge(&mut self, config: ParsedConfig) -> Result<()> {
@@ -49,7 +51,7 @@ impl Config {
         }
 
         for entry in config.env {
-            self.add_env(entry);
+            self.add_env(entry)?;
         }
 
         Ok(())
@@ -61,7 +63,7 @@ impl Config {
         }
 
         for spec in &options.env {
-            self.add_env(envs::parse_assignment(spec)?);
+            self.add_env(envs::parse_assignment(spec)?)?;
         }
 
         self.command.clone_from(&options.command);

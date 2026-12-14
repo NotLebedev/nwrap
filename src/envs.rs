@@ -5,6 +5,10 @@
 
 use crate::error::{Error, Result};
 
+/// Variables the launcher owns. Letting a config override them would change how
+/// the sandbox starts rather than what the payload sees.
+const RESERVED: [&str; 5] = ["PATH", "HOME", "NWRAP_UID", "NWRAP_GID", "NWRAP_USER"];
+
 /// Parse `KEY=VALUE` from `--env`. Everything after the first `=` is the value,
 /// so values may contain `=` themselves.
 pub fn parse_assignment(spec: &str) -> Result<(String, String)> {
@@ -14,7 +18,30 @@ pub fn parse_assignment(spec: &str) -> Result<(String, String)> {
     if key.is_empty() {
         return Err(Error::new(format!("--env expects KEY=VALUE, got ({spec})")));
     }
+    validate(key)?;
     Ok((key.to_string(), value.to_string()))
+}
+
+/// Reject names that are not portable environment variables, and the variables
+/// the launcher sets itself.
+pub fn validate(key: &str) -> Result<()> {
+    let mut chars = key.chars();
+    let well_formed = matches!(
+        chars.next(),
+        Some(first) if first.is_ascii_alphabetic() || first == '_'
+    ) && chars
+        .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    if !well_formed {
+        return Err(Error::new(format!(
+            "`{key}` is not a valid environment variable name"
+        )));
+    }
+    if RESERVED.contains(&key) {
+        return Err(Error::new(format!(
+            "`{key}` is set by the launcher and cannot be overridden"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -56,5 +83,19 @@ mod tests {
     #[test]
     fn empty_key_is_rejected() {
         assert!(parse_assignment("=value").is_err());
+    }
+
+    #[test]
+    fn launcher_owned_names_are_rejected() {
+        assert!(parse_assignment("PATH=/tmp").is_err());
+        assert!(parse_assignment("HOME=/tmp").is_err());
+        assert!(parse_assignment("NWRAP_UID=0").is_err());
+    }
+
+    #[test]
+    fn names_must_be_portable() {
+        assert!(parse_assignment("1BAD=1").is_err());
+        assert!(parse_assignment("BAD-NAME=1").is_err());
+        assert!(parse_assignment("GOOD_NAME=1").is_ok());
     }
 }

@@ -6,6 +6,11 @@
 //! `bwrap` starts with an empty tmpfs root, which is the equivalent of the
 //! `FROM scratch` image this launcher used to run. Everything the sandbox sees
 //! is a bind mount assembled here.
+//!
+//! The user namespace is created by `unshare` before `bwrap` starts: container
+//! root maps to a subordinate ID, so the root-owned activation phase can write
+//! inside the sandbox, and the payload later runs as the invoking user with no
+//! capabilities at all.
 
 use std::fmt;
 use std::fs;
@@ -15,24 +20,39 @@ use std::process::Command;
 use crate::config::Config;
 use crate::error::{Error, Result, status_code};
 use crate::mount::{Mode, Mount};
+use crate::userns::{Identity, SubIds};
 
 pub const CONTAINER_HOME: &str = "/home/nixdev";
 pub const DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket";
 const WORKSPACE: &str = "/workspace";
-/// Stable sandbox path for the base profile's tools, like NixOS's
-/// `/run/current-system/sw/bin`.
-const RUNTIME_BIN: &str = "/run/nwrap/bin";
+/// Stable sandbox path for the base profile, like NixOS's
+/// `/run/current-system/sw`.
+const PROFILE: &str = "/run/nwrap/profile";
+const PROFILE_BIN: &str = "/run/nwrap/profile/bin";
+/// Mount points whose ancestors the payload must be able to traverse.
+/// Bubblewrap creates missing parents as mode 0700, which would lock out the
+/// unprivileged payload, so they are created explicitly with normal modes.
+const MOUNT_DIRS: &[&str] = &[
+    "/bin",
+    "/usr",
+    "/usr/bin",
+    "/etc",
+    "/home",
+    "/run",
+    "/run/nwrap",
+    "/nix",
+    "/nix/var",
+    "/nix/var/nix",
+];
 
 /// Host and profile locations that the sandbox is assembled from.
 #[derive(Debug, Clone)]
 pub struct Layout {
     /// Directory containing the resolved `nix` executable.
     pub nix_bin_dir: PathBuf,
-    /// Built base profile (`sandboxBase`) with `bin`, `etc`, `enter` and
-    /// `shell`.
+    /// Built base profile (`sandboxBase`) with `bin`, `etc`, `activate`,
+    /// `enter`, `entry` and `shell`.
     pub sandbox_base: PathBuf,
-    /// Entries of `sandboxBase/etc`, each mounted read-only at `/etc/<name>`.
-    pub etc_entries: Vec<String>,
     /// Target of `sandboxBase/shell`; the default command inside the sandbox.
     pub shell: PathBuf,
     /// Throwaway host directory mounted as the sandbox home.
@@ -46,7 +66,7 @@ impl Layout {
     /// tools. Nothing else exists in the empty root, so FHS directories such
     /// as `/usr/sbin` or `/usr/local/bin` would only add dead entries.
     fn path(&self) -> String {
-        format!("{}:{}", self.nix_bin_dir.display(), RUNTIME_BIN)
+        format!("{}:{}", self.nix_bin_dir.display(), PROFILE_BIN)
     }
 }
 
@@ -70,6 +90,16 @@ fn symlink(target: impl fmt::Display, link: impl fmt::Display) -> [String; 3] {
     ]
 }
 
+/// `--perms PERMS --dir PATH`.
+fn dir(perms: &str, path: impl fmt::Display) -> [String; 4] {
+    [
+        "--perms".to_string(),
+        perms.to_string(),
+        "--dir".to_string(),
+        path.to_string(),
+    ]
+}
+
 fn environment(key: &str, value: impl fmt::Display) -> [String; 3] {
     ["--setenv".to_string(), key.to_string(), value.to_string()]
 }
@@ -87,30 +117,70 @@ fn mount_args(mount: &Mount) -> Vec<String> {
             mode: Mode::ReadOnly,
         } => bind("--ro-bind", host, container).to_vec(),
         // The root is already a writable tmpfs, so an anonymous volume is just
-        // an empty directory: no second tmpfs is needed.
-        Mount::Anonymous { container } => option("--dir", container).to_vec(),
+        // an empty directory. It belongs to sandbox root, so it is world
+        // writable like `/tmp`; otherwise the payload could not use it.
+        Mount::Anonymous { container } => dir("1777", container).to_vec(),
     }
+}
+
+/// `--dir` arguments for the ancestors of a user mount, added once each.
+///
+/// Bubblewrap creates missing mount destinations itself, but as sandbox root
+/// and with modes the unprivileged payload cannot traverse. Creating the
+/// parents explicitly keeps nested destinations usable.
+fn nesting_dirs(container: &str, known: &mut Vec<String>) -> Vec<String> {
+    let mut args = Vec::new();
+    let parts: Vec<&str> = container
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut prefix = String::new();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        prefix.push('/');
+        prefix.push_str(part);
+        if known.iter().any(|value| value == &prefix) {
+            continue;
+        }
+        args.extend(dir("1777", &prefix));
+        known.push(prefix.clone());
+    }
+    args
+}
+
+/// Mount points the root tmpfs needs before anything is mounted over them.
+fn root_dirs() -> Vec<String> {
+    let mut args = dir("1777", "/tmp").to_vec();
+    for path in MOUNT_DIRS {
+        args.extend(dir("0755", path));
+    }
+    args
 }
 
 pub fn run_argv(
     config: &Config,
     layout: &Layout,
+    ids: &Identity,
     interactive: bool,
     term: Option<&str>,
 ) -> Vec<String> {
-    // `--unshare-user` keeps files written inside owned by the invoking user,
-    // `--unshare-pid` gives the payload its own process namespace, and
-    // `--die-with-parent` stops the payload when the launcher dies.
-    // Networking stays shared with the host.
-    let mut argv: Vec<String> = ["--unshare-user", "--unshare-pid", "--die-with-parent"]
-        .map(str::to_string)
-        .to_vec();
+    // The user namespace already exists, so no `--unshare-user` here.
+    // Every other namespace is private: the payload gets its own pid, ipc, uts
+    // and cgroup view, and `--die-with-parent` stops it when the launcher dies.
+    // Networking and the mount table stay shared with the sandbox root.
+    let mut argv: Vec<String> = [
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--die-with-parent",
+    ]
+    .map(str::to_string)
+    .to_vec();
 
     argv.extend(option("--tmpfs", "/"));
     argv.extend(option("--proc", "/proc"));
     argv.extend(option("--dev", "/dev"));
-    // The root is already tmpfs; `/tmp` only needs to exist for `TMPDIR`.
-    argv.extend(option("--dir", "/tmp"));
+    argv.extend(root_dirs());
     argv.extend(option("--chdir", WORKSPACE));
 
     argv.extend(bind("--bind", layout.workspace.display(), WORKSPACE));
@@ -121,31 +191,30 @@ pub fn run_argv(
         layout.sandbox_home.display(),
         CONTAINER_HOME,
     ));
-    argv.extend(bind(
-        "--ro-bind",
-        layout.sandbox_base.join("bin").display(),
-        RUNTIME_BIN,
-    ));
+    // The whole profile is visible, not just its `bin`: the activation script
+    // symlinks `etc` entries into the sandbox `/etc` at run time.
+    argv.extend(bind("--ro-bind", layout.sandbox_base.display(), PROFILE));
     // NixOS has exactly two FHS entry points because shebangs hardcode them;
     // the rest of `/bin` and `/usr/bin` stays absent.
-    argv.extend(symlink(format!("{RUNTIME_BIN}/sh"), "/bin/sh"));
-    argv.extend(symlink(format!("{RUNTIME_BIN}/env"), "/usr/bin/env"));
-    // Every entry of the profile's `etc` lands at the matching path, so
-    // packages can ship configuration (the CA certificates by default).
-    for name in &layout.etc_entries {
-        let source = layout.sandbox_base.join("etc").join(name);
-        argv.extend(bind("--ro-bind", source.display(), format!("/etc/{name}")));
-    }
+    argv.extend(symlink(format!("{PROFILE_BIN}/sh"), "/bin/sh"));
+    argv.extend(symlink(format!("{PROFILE_BIN}/env"), "/usr/bin/env"));
     // Mount the host copies when they exist so name resolution behaves the
-    // same as on the host.
+    // same as on the host. Activation leaves them alone because they already
+    // exist by the time it runs.
     argv.extend(bind("--ro-bind-try", "/etc/hosts", "/etc/hosts"));
     argv.extend(bind(
         "--ro-bind-try",
         "/etc/resolv.conf",
         "/etc/resolv.conf",
     ));
-
+    // Nested destinations need their parents before the bind is applied, so the
+    // directories are tracked and emitted in mount order.
+    let mut known_dirs: Vec<String> = ["/tmp".to_string()]
+        .into_iter()
+        .chain(MOUNT_DIRS.iter().map(|path| (*path).to_string()))
+        .collect();
     for mount in &config.mounts {
+        argv.extend(nesting_dirs(mount.container(), &mut known_dirs));
         argv.extend(mount_args(mount));
     }
 
@@ -162,6 +231,11 @@ pub fn run_argv(
     ] {
         argv.extend(environment(key, value));
     }
+    // Read by the profile's `entry` script, which runs activation as root and
+    // then drops to this user for the payload.
+    argv.extend(environment("NWRAP_UID", ids.uid));
+    argv.extend(environment("NWRAP_GID", ids.gid));
+    argv.extend(environment("NWRAP_USER", &ids.name));
     argv.extend(environment("PATH", layout.path()));
 
     if interactive {
@@ -173,13 +247,29 @@ pub fn run_argv(
     }
 
     argv.push("--".to_string());
-    argv.push(layout.sandbox_base.join("enter").display().to_string());
+    argv.push(layout.sandbox_base.join("entry").display().to_string());
     if config.command.is_empty() {
         argv.push(layout.shell.display().to_string());
     } else {
         argv.extend(config.command.iter().cloned());
     }
     argv
+}
+
+/// `unshare` arguments that create the namespace and map the two identities.
+fn user_namespace_args(ids: &Identity, subids: SubIds) -> Vec<String> {
+    [
+        "--user".to_string(),
+        format!("--map-users=0:{}:1", subids.uid),
+        format!("--map-users={}:{}:1", ids.uid, ids.uid),
+        format!("--map-groups=0:{}:1", subids.gid),
+        format!("--map-groups={}:{}:1", ids.gid, ids.gid),
+        // Enter as container root so the `entry` script can activate.
+        "--setuid=0".to_string(),
+        "--setgid=0".to_string(),
+        "--".to_string(),
+    ]
+    .to_vec()
 }
 
 /// Create missing bind sources. Bubblewrap fails on a missing source, so the
@@ -193,6 +283,7 @@ pub fn ensure_mount_sources(config: &Config) -> Result<()> {
         if path.exists() {
             continue;
         }
+        eprintln!("creating missing mount source {}", path.display());
         fs::create_dir_all(path).map_err(|error| {
             Error::from_io(
                 &format!("cannot create mount source {}", path.display()),
@@ -203,39 +294,55 @@ pub fn ensure_mount_sources(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Names of the entries in the base profile's `etc`, sorted so the argument
-/// vector is deterministic. A profile without `etc` contributes nothing.
-pub fn etc_entries(sandbox_base: &Path) -> Result<Vec<String>> {
-    let etc = sandbox_base.join("etc");
-    let entries = match fs::read_dir(&etc) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(Error::from_io(
-                &format!("cannot read {}", etc.display()),
-                &error,
-            ));
+/// Create a mount destination's parents inside the host-backed mount they land
+/// in, as the invoking user. Bubblewrap would otherwise create them as sandbox
+/// root, leaving the host directories owned by the subordinate ID.
+pub fn prepare_mount_dirs(config: &Config, layout: &Layout) -> Result<()> {
+    // Container prefix -> host directory, in the order the mounts are applied.
+    let mut bases = vec![
+        (CONTAINER_HOME.to_string(), layout.sandbox_home.clone()),
+        (WORKSPACE.to_string(), layout.workspace.clone()),
+    ];
+    for mount in &config.mounts {
+        let container = mount.container();
+        if let Some(parent) = Path::new(container).parent()
+            && let Some((base, host_base)) = bases
+                .iter()
+                .filter(|(base, _)| parent.starts_with(base))
+                .max_by_key(|(base, _)| base.len())
+        {
+            let relative = parent.strip_prefix(base).unwrap_or(Path::new(""));
+            let host = host_base.join(relative);
+            if !host.exists() {
+                fs::create_dir_all(&host).map_err(|error| {
+                    Error::from_io(
+                        &format!("cannot create mount destination {}", host.display()),
+                        &error,
+                    )
+                })?;
+            }
         }
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry
-            .map_err(|error| Error::from_io(&format!("cannot read {}", etc.display()), &error))?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
+        if let Mount::Bind { host, .. } = mount {
+            bases.push((container.to_string(), PathBuf::from(host)));
+        }
     }
-    names.sort();
-    Ok(names)
+    Ok(())
 }
 
-pub fn run(argv: &[String]) -> Result<()> {
-    let status = Command::new("bwrap")
-        .args(argv)
+/// Run `bwrap` inside the prepared user namespace.
+pub fn run(layout: &Layout, ids: &Identity, subids: SubIds, argv: &[String]) -> Result<()> {
+    let mut command = Command::new(layout.sandbox_base.join("bin/unshare"));
+    command.args(user_namespace_args(ids, subids));
+    command.arg(layout.sandbox_base.join("bin/bwrap"));
+    command.args(argv);
+
+    let status = command
         .status()
-        .map_err(|error| Error::from_io("cannot run bubblewrap", &error))?;
+        .map_err(|error| Error::from_io("cannot run the sandbox", &error))?;
     if status.success() {
         Ok(())
     } else {
-        // Nothing to add: bwrap already reported the failure itself.
+        // Nothing to add: `unshare` or `bwrap` already reported the failure.
         Err(Error::silent(status_code(status)))
     }
 }
@@ -247,11 +354,20 @@ mod tests {
     use super::*;
     use crate::mount::{Mode, Mount};
 
+    const IDS: Identity = Identity {
+        uid: 1000,
+        gid: 100,
+        name: String::new(),
+    };
+    const SUBIDS: SubIds = SubIds {
+        uid: 100_000,
+        gid: 100_000,
+    };
+
     fn layout() -> Layout {
         Layout {
             nix_bin_dir: PathBuf::from("/nix/store/nix-bin"),
             sandbox_base: PathBuf::from("/nix/store/base-profile"),
-            etc_entries: vec!["ssl".to_string()],
             shell: PathBuf::from("/nix/store/bash/bin/bash"),
             sandbox_home: PathBuf::from("/tmp/home.abc"),
             workspace: PathBuf::from("/work/project"),
@@ -282,13 +398,28 @@ mod tests {
         }
     }
 
+    fn argv_of(command: &[&str]) -> Vec<String> {
+        run_argv(&plan(command), &layout(), &IDS, false, None)
+    }
+
+    /// The root layout: namespaces, the empty root, and the directories the
+    /// unprivileged payload must be able to traverse.
     #[test]
-    fn argv_has_the_documented_order() {
+    fn argv_starts_with_the_scratch_root() {
+        let owned = argv_of(&["nix", "develop"]);
+        let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let split = argv
+            .iter()
+            .position(|arg| *arg == "--chdir")
+            .expect("--chdir");
+
         assert_eq!(
-            run_argv(&plan(&["nix", "develop"]), &layout(), false, None),
-            vec![
-                "--unshare-user",
+            &argv[..split],
+            [
                 "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--unshare-cgroup-try",
                 "--die-with-parent",
                 "--tmpfs",
                 "/",
@@ -296,8 +427,66 @@ mod tests {
                 "/proc",
                 "--dev",
                 "/dev",
+                "--perms",
+                "1777",
                 "--dir",
                 "/tmp",
+                "--perms",
+                "0755",
+                "--dir",
+                "/bin",
+                "--perms",
+                "0755",
+                "--dir",
+                "/usr",
+                "--perms",
+                "0755",
+                "--dir",
+                "/usr/bin",
+                "--perms",
+                "0755",
+                "--dir",
+                "/etc",
+                "--perms",
+                "0755",
+                "--dir",
+                "/home",
+                "--perms",
+                "0755",
+                "--dir",
+                "/run",
+                "--perms",
+                "0755",
+                "--dir",
+                "/run/nwrap",
+                "--perms",
+                "0755",
+                "--dir",
+                "/nix",
+                "--perms",
+                "0755",
+                "--dir",
+                "/nix/var",
+                "--perms",
+                "0755",
+                "--dir",
+                "/nix/var/nix",
+            ]
+        );
+    }
+
+    #[test]
+    fn argv_continues_with_mounts_and_environment() {
+        let owned = argv_of(&["nix", "develop"]);
+        let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let split = argv
+            .iter()
+            .position(|arg| *arg == "--chdir")
+            .expect("--chdir");
+
+        assert_eq!(
+            &argv[split..],
+            [
                 "--chdir",
                 "/workspace",
                 "--bind",
@@ -313,29 +502,32 @@ mod tests {
                 "/tmp/home.abc",
                 "/home/nixdev",
                 "--ro-bind",
-                "/nix/store/base-profile/bin",
-                "/run/nwrap/bin",
+                "/nix/store/base-profile",
+                "/run/nwrap/profile",
                 "--symlink",
-                "/run/nwrap/bin/sh",
+                "/run/nwrap/profile/bin/sh",
                 "/bin/sh",
                 "--symlink",
-                "/run/nwrap/bin/env",
+                "/run/nwrap/profile/bin/env",
                 "/usr/bin/env",
-                "--ro-bind",
-                "/nix/store/base-profile/etc/ssl",
-                "/etc/ssl",
                 "--ro-bind-try",
                 "/etc/hosts",
                 "/etc/hosts",
                 "--ro-bind-try",
                 "/etc/resolv.conf",
                 "/etc/resolv.conf",
+                "--perms",
+                "1777",
+                "--dir",
+                "/home/nixdev",
                 "--bind",
                 "/home/u/.pi",
                 "/home/nixdev/.pi",
                 "--ro-bind",
                 "/host/scratch",
                 "/scratch",
+                "--perms",
+                "1777",
                 "--dir",
                 "/cache",
                 "--clearenv",
@@ -352,10 +544,19 @@ mod tests {
                 "HOME",
                 "/home/nixdev",
                 "--setenv",
+                "NWRAP_UID",
+                "1000",
+                "--setenv",
+                "NWRAP_GID",
+                "100",
+                "--setenv",
+                "NWRAP_USER",
+                "",
+                "--setenv",
                 "PATH",
-                "/nix/store/nix-bin:/run/nwrap/bin",
+                "/nix/store/nix-bin:/run/nwrap/profile/bin",
                 "--",
-                "/nix/store/base-profile/enter",
+                "/nix/store/base-profile/entry",
                 "nix",
                 "develop",
             ]
@@ -363,8 +564,25 @@ mod tests {
     }
 
     #[test]
+    fn the_user_namespace_maps_container_root_and_the_user() {
+        assert_eq!(
+            user_namespace_args(&IDS, SUBIDS),
+            vec![
+                "--user",
+                "--map-users=0:100000:1",
+                "--map-users=1000:1000:1",
+                "--map-groups=0:100000:1",
+                "--map-groups=100:100:1",
+                "--setuid=0",
+                "--setgid=0",
+                "--",
+            ]
+        );
+    }
+
+    #[test]
     fn interactive_runs_get_the_terminal_type() {
-        let argv = run_argv(&plan(&[]), &layout(), true, Some("xterm-256color"));
+        let argv = run_argv(&plan(&[]), &layout(), &IDS, true, Some("xterm-256color"));
         let term = argv
             .windows(3)
             .position(|window| window == ["--setenv", "TERM", "xterm-256color"])
@@ -379,7 +597,7 @@ mod tests {
 
     #[test]
     fn non_interactive_runs_do_not_forward_the_terminal_type() {
-        let argv = run_argv(&plan(&[]), &layout(), false, Some("xterm-256color"));
+        let argv = run_argv(&plan(&[]), &layout(), &IDS, false, Some("xterm-256color"));
         assert!(!argv.iter().any(|arg| arg == "TERM"));
     }
 

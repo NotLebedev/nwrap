@@ -1,7 +1,8 @@
 //! The disposable sandbox home.
 //!
-//! Bubblewrap runs the payload as the invoking user (no user namespace mapping
-//! to root), so `TempDir` can remove everything it created without help.
+//! Activation runs as container root first, but the payload and everything it
+//! creates run as the invoking user, so `TempDir` can remove the leftovers
+//! without help.
 
 use std::path::Path;
 

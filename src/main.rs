@@ -12,6 +12,7 @@ mod mount;
 mod nix;
 mod paths;
 mod signal;
+mod userns;
 
 use std::fs;
 use std::io::IsTerminal;
@@ -41,16 +42,21 @@ fn run() -> Result<ExitCode> {
 
     let nix = nix::find_executable()?;
     nix::ensure_daemon()?;
+
+    // The sandbox identities are environment prerequisites; check them before
+    // the comparatively slow profile build.
+    let identity = userns::current()?;
+    userns::ensure_helpers()?;
+    let subids = userns::subordinate(&identity)?;
+
     let sandbox_base = nix::build_base_profile(&paths)?;
     let shell = resolve_shell(&sandbox_base)?;
-    let etc_entries = bwrap::etc_entries(&sandbox_base)?;
     let home = SandboxHome::create()?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let layout = Layout {
         nix_bin_dir: nix.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
         sandbox_base,
-        etc_entries,
         shell,
         sandbox_home: home.path().to_path_buf(),
         workspace: paths.cwd().to_path_buf(),
@@ -58,11 +64,12 @@ fn run() -> Result<ExitCode> {
 
     let term = std::env::var("TERM").ok();
     bwrap::ensure_mount_sources(&config)?;
-    let argv = bwrap::run_argv(&config, &layout, interactive, term.as_deref());
+    bwrap::prepare_mount_dirs(&config, &layout)?;
+    let argv = bwrap::run_argv(&config, &layout, &identity, interactive, term.as_deref());
     // The guard is dropped before the home is cleaned up, so a second Ctrl-C
     // during cleanup behaves normally again.
     let _sigint = interactive.then(IgnoreSigint::install).transpose()?;
-    bwrap::run(&argv)?;
+    bwrap::run(&layout, &identity, subids, &argv)?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -114,7 +114,7 @@ fn base_profile_supplies_tools_and_environment() {
         "printf '#!/usr/bin/env bash\\necho shebang-ok\\n' > /tmp/probe; ",
         "chmod +x /tmp/probe; ",
         "test \"$(/tmp/probe)\" = shebang-ok; ",
-        "case \":$PATH:\" in *:/run/nwrap/bin:*) ;; *) exit 1;; esac; ",
+        "case \":$PATH:\" in *:/run/nwrap/profile/bin:*) ;; *) exit 1;; esac; ",
         "test -w /tmp"
     );
 
@@ -126,10 +126,40 @@ fn base_profile_supplies_tools_and_environment() {
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(
-        stdout(&out).contains("/run/nwrap/bin/hello"),
+        stdout(&out).contains("/run/nwrap/profile/bin/hello"),
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn activation_runs_as_root_before_the_payload() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+
+    // The fixture activation script records the identities it saw and writes to
+    // the tmpfs `/etc`; the payload runs as the invoking user, has no
+    // capabilities, and cannot undo any of it.
+    let probe = concat!(
+        "set -e; ",
+        "test \"$(cat /run/nwrap/activation-id)\" = 0:0; ",
+        "test \"$(id -u)\" -ne 0; ",
+        "test \"$(id -g)\" -ne 0; ",
+        "test \"$(cat /etc/nwrap-activation)\" = activated; ",
+        "grep -q \":x:$(id -u):$(id -g):\" /etc/passwd; ",
+        "grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status; ",
+        "grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; ",
+        "! touch /etc/nwrap-probe 2>/dev/null"
+    );
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &["--no-config", "--", "sh", "-c", probe],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
 
 #[test]
@@ -297,6 +327,43 @@ fn mount_flag_adds_a_read_write_mount() {
     assert_eq!(stdout(&out), "from the host");
     let written = fs::read_to_string(host.path().join("output.txt")).expect("read the output file");
     assert_eq!(written, "created\n");
+}
+
+/// Nested destinations are reachable even though bubblewrap creates their
+/// ancestors itself.
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn nested_mount_destinations_are_usable() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let host = tempdir().expect("host directory");
+    let workspace = tempdir().expect("workspace");
+    let mount = format!("{}:/home/nixdev/nested/deep", host.path().display());
+
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &[
+            "--no-config",
+            "--mount",
+            &mount,
+            "--mount",
+            "/home/nixdev/nested/anon",
+            "--",
+            "sh",
+            "-c",
+            "echo mounted > /home/nixdev/nested/deep/file; echo volume > /home/nixdev/nested/anon/file; test -s /home/nixdev/nested/anon/file",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let written = fs::read_to_string(host.path().join("file")).expect("read the mounted file");
+    assert_eq!(
+        written,
+        "mounted
+"
+    );
 }
 
 #[test]
@@ -624,11 +691,41 @@ fn sandbox() -> Option<&'static Sandbox> {
 }
 
 fn gate() -> Option<String> {
-    nix_gate().or_else(|| {
-        which("bwrap")
-            .is_none()
-            .then(|| "bwrap not found on PATH".to_owned())
-    })
+    nix_gate().or_else(userns_gate)
+}
+
+/// The root mapping needs the privileged map helpers and a subordinate range
+/// for the invoking user; without them the sandbox cannot start at all.
+fn userns_gate() -> Option<String> {
+    for helper in ["newuidmap", "newgidmap"] {
+        if which(helper).is_none() {
+            return Some(format!("{helper} not found on PATH"));
+        }
+    }
+
+    let output = Command::new("id").arg("-un").output().ok()?;
+    if !output.status.success() {
+        return Some("cannot determine the invoking user name".to_owned());
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    for path in ["/etc/subuid", "/etc/subgid"] {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return Some(format!("cannot read {path}"));
+        };
+        let found = contents.lines().any(|line| {
+            let mut fields = line.split(':');
+            fields.next() == Some(name.as_str())
+                && fields.next().is_some()
+                && fields
+                    .next()
+                    .and_then(|count| count.trim().parse::<u32>().ok())
+                    .is_some_and(|count| count > 0)
+        });
+        if !found {
+            return Some(format!("no subordinate ID for {name} in {path}"));
+        }
+    }
+    None
 }
 
 fn nix_gate() -> Option<String> {
