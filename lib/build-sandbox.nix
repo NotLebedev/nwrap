@@ -46,7 +46,11 @@ let
   );
   activationLinks = lib.concatMapStringsSep "\n" (
     package: ''
-      if [ -e "$out/share/nwrap/activate/${package.name}" ]; then
+      if [ ! -f "${package.activation}" ] || [ ! -x "${package.activation}" ]; then
+        echo "buildSandbox: activation ${package.name} must be an executable regular file" >&2
+        exit 1
+      fi
+      if [ -e "$out/share/nwrap/activate/${package.name}" ] || [ -L "$out/share/nwrap/activate/${package.name}" ]; then
         echo "buildSandbox: two packages provide an activation script named ${package.name}" >&2
         exit 1
       fi
@@ -57,10 +61,12 @@ let
   # Runs as container root without capabilities: make the profile's /etc entries
   # visible, provide the identity database the sandbox lacks, then run the
   # packages' activation scripts. It owns the tmpfs root, so it can write /etc
-  # and /run; everything else it sees is either read-only or owned by the payload
-  # user, which it cannot touch without capabilities.
+  # and /run. Elsewhere normal file permissions apply: without capabilities it
+  # cannot bypass them, although world-writable files remain writable.
   activate = pkgs.writeShellScript "nwrap-activate" ''
     set -euo pipefail
+    umask 0022
+    mkdir -p -m 700 /root
 
     # Locate the profile through `$0`; embedding its store path here while the
     # profile links to this script would make the two derivations cyclic.
@@ -105,9 +111,9 @@ let
     gid=$NWRAP_GID
 
     # Activation runs with a fixed environment and no capabilities at all, so a
-    # repository's configuration cannot steer it, and it cannot modify anything
-    # the payload user owns. Its stdin/stdout stay apart from the payload's; a
-    # failure is reported with its own exit code.
+    # repository's configuration cannot steer it or bypass file permissions.
+    # Its stdin/stdout stay apart from the payload's; a failure is reported with
+    # its own exit code.
     if ! env -i PATH="$profile/bin" HOME=/root \
       NWRAP_UID="$uid" NWRAP_GID="$gid" NWRAP_USER="''${NWRAP_USER:-}" \
       ${lib.getExe' pkgs.util-linux "setpriv"} \
