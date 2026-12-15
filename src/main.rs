@@ -43,7 +43,6 @@ fn run() -> Result<ExitCode> {
     let reserved = envs::reserved_from_profile(&config.base)?;
     envs::validate_reserved(&config.env, &reserved)?;
 
-    let nix = nix::find_executable()?;
     nix::ensure_daemon()?;
 
     // The sandbox identities are environment prerequisites; check them before
@@ -57,7 +56,6 @@ fn run() -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let layout = Layout {
-        nix_bin_dir: nix.parent().unwrap_or_else(|| Path::new("/")).to_path_buf(),
         sandbox_base,
         shell,
         sandbox_home: home.path().to_path_buf(),

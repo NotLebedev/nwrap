@@ -1,62 +1,15 @@
-//! Host nix: locating the executable and checking the daemon.
+//! Host nix daemon check.
 //!
-//! The sandbox mounts `/nix/store` from the host read-only, so everything the
-//! container runs has to be a store path already. That is why a `nix` from a
-//! profile outside the store is rejected instead of quietly producing a
-//! container where nothing works.
+//! The sandbox gets its `nix` from the base profile and shares the host store
+//! and daemon through the mounted socket. Fail early with a distinct status
+//! when that socket is missing instead of letting later nix errors speak.
 
-use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
 
 use crate::bwrap::DAEMON_SOCKET;
 use crate::error::{Error, Result};
-
-const STORE: &str = "/nix/store";
-
-pub fn find_executable() -> Result<PathBuf> {
-    let path = env::var_os("PATH").unwrap_or_default();
-    find_in(&path)
-}
-
-/// Resolve the first executable `nix` on `path` and insist it lives in the
-/// store. Split from [`find_executable`] so tests can supply their own search
-/// path.
-fn find_in(path: &OsStr) -> Result<PathBuf> {
-    for dir in env::split_paths(path) {
-        let candidate = dir.join("nix");
-        let Ok(metadata) = fs::metadata(&candidate) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        let resolved = fs::canonicalize(&candidate).map_err(|error| {
-            Error::from_io(&format!("cannot resolve {}", candidate.display()), &error)
-        })?;
-
-        if resolved.starts_with(STORE) {
-            return Ok(resolved);
-        }
-
-        return Err(Error::with_code(
-            format!(
-                "host 'nix' resolved to ({}), which is not inside {STORE}. \
-                 nwrap bind-mounts {STORE} read-only, so the nix executable and \
-                 its dependencies must live in the store to be usable inside the container.",
-                resolved.display(),
-            ),
-            127,
-        ));
-    }
-    Err(Error::with_code(
-        "no 'nix' executable was found on the host PATH.",
-        127,
-    ))
-}
 
 /// Fail early with a distinct status when the daemon everything relies on is
 /// not running: the later nix error would be much less obvious.
@@ -98,51 +51,4 @@ pub fn ensure_daemon() -> Result<()> {
         ),
         2,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
-
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn missing_nix_is_reported_with_127() {
-        let error = find_in(OsStr::new("/nonexistent/bin")).err();
-        assert!(
-            error
-                .as_ref()
-                .is_some_and(|error| error.to_string().contains("no 'nix' executable")),
-            "unexpected result: {error:?}"
-        );
-        assert_eq!(error.map(|error| error.code()), Some(127));
-    }
-
-    #[test]
-    fn nix_outside_the_store_is_rejected() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let nix = root.path().join("nix");
-        fs::write(&nix, "#!/bin/sh\n").expect("write fake nix");
-        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let error = find_in(root.path().as_os_str()).err();
-
-        assert!(
-            error
-                .as_ref()
-                .is_some_and(|error| error.to_string().contains("not inside /nix/store")),
-            "unexpected result: {error:?}"
-        );
-    }
-
-    #[test]
-    fn non_executable_nix_is_skipped() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let nix = root.path().join("nix");
-        fs::write(&nix, "").expect("write fake nix");
-        fs::set_permissions(&nix, fs::Permissions::from_mode(0o644)).expect("chmod");
-
-        assert!(find_in(root.path().as_os_str()).is_err());
-    }
 }

@@ -13,7 +13,7 @@
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -30,36 +30,6 @@ static SERIAL: Mutex<()> = Mutex::new(());
 // ---------------------------------------------------------------------------
 // Fast tests
 // ---------------------------------------------------------------------------
-
-#[test]
-fn host_nix_outside_the_store_is_rejected() {
-    let bin = tempdir().expect("temp dir");
-    let fake = bin.path().join("nix");
-    fs::write(&fake, "#!/bin/sh\nexit 3\n").expect("write fake nix");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
-        .expect("make the fake nix executable");
-    let xdg = bin.path().join("xdg");
-    fs::create_dir_all(xdg.join("nwrap")).expect("create config directory");
-    fs::write(
-        xdg.join("nwrap/config.toml"),
-        "base = \"/nix/store/base\"\n",
-    )
-    .expect("write config");
-
-    let out = Command::new(bin_path())
-        .env("PATH", bin.path())
-        .env("XDG_CONFIG_HOME", &xdg)
-        .args(["--", "true"])
-        .output()
-        .expect("run nwrap");
-
-    assert_eq!(out.status.code(), Some(127), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("is not inside /nix/store"),
-        "{}",
-        stderr(&out)
-    );
-}
 
 #[test]
 fn unknown_config_keys_are_rejected() {
@@ -118,6 +88,7 @@ fn base_profile_supplies_tools_and_environment() {
     let probe = concat!(
         "set -e; ",
         "command -v hello; ",
+        "test \"$(command -v nix)\" = /run/nwrap/profile/bin/nix; ",
         "test \"$NIX_REMOTE\" = daemon; ",
         "test \"$TMPDIR\" = /tmp; ",
         "test -d /etc/ssl/certs; ",

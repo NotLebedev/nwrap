@@ -9,7 +9,7 @@ let
   fixedEnv = {
     HOME = "/home/nixdev";
     NIX_REMOTE = "daemon";
-    NIX_EXTRA_EXPERIMENTAL_FEATURES = "nix-command flakes";
+    NIX_CONFIG = "experimental-features = nix-command flakes";
     SSL_CERT_FILE = caBundle;
     NIX_SSL_CERT_FILE = caBundle;
     NODE_EXTRA_CA_CERTS = caBundle;
@@ -130,6 +130,7 @@ let
       pkgs.findutils
       pkgs.gnugrep
       pkgs.gnused
+      pkgs.nix
       pkgs.cacert
       pkgs.util-linux
     ]

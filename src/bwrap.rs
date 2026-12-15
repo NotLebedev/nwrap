@@ -48,8 +48,6 @@ const MOUNT_DIRS: &[&str] = &[
 /// Host and profile locations that the sandbox is assembled from.
 #[derive(Debug, Clone)]
 pub struct Layout {
-    /// Directory containing the resolved `nix` executable.
-    pub nix_bin_dir: PathBuf,
     /// Base profile directory from `config.toml` with `bin`, `etc`, `activate`,
     /// `enter`, `entry` and `shell`.
     pub sandbox_base: PathBuf,
@@ -59,15 +57,6 @@ pub struct Layout {
     pub sandbox_home: PathBuf,
     /// Current working directory, mounted read-write.
     pub workspace: PathBuf,
-}
-
-impl Layout {
-    /// The sandbox `PATH`: the store-provided `nix` and the base profile's
-    /// tools. Nothing else exists in the empty root, so FHS directories such
-    /// as `/usr/sbin` or `/usr/local/bin` would only add dead entries.
-    fn path(&self) -> String {
-        format!("{}:{}", self.nix_bin_dir.display(), PROFILE_BIN)
-    }
 }
 
 /// Two arguments that belong together, such as `--tmpfs /tmp`.
@@ -232,7 +221,7 @@ pub fn run_argv(
     argv.extend(environment("NWRAP_UID", ids.uid));
     argv.extend(environment("NWRAP_GID", ids.gid));
     argv.extend(environment("NWRAP_USER", &ids.name));
-    argv.extend(environment("PATH", layout.path()));
+    argv.extend(environment("PATH", PROFILE_BIN));
 
     if interactive {
         // Forward the terminal type so that tools inside the sandbox can pick
@@ -387,7 +376,6 @@ mod tests {
 
     fn layout() -> Layout {
         Layout {
-            nix_bin_dir: PathBuf::from("/nix/store/nix-bin"),
             sandbox_base: PathBuf::from("/nix/store/base-profile"),
             shell: PathBuf::from("/nix/store/bash/bin/bash"),
             sandbox_home: PathBuf::from("/tmp/home.abc"),
@@ -567,7 +555,7 @@ mod tests {
                 "",
                 "--setenv",
                 "PATH",
-                "/nix/store/nix-bin:/run/nwrap/profile/bin",
+                "/run/nwrap/profile/bin",
                 "--",
                 "/nix/store/base-profile/entry",
                 "nix",

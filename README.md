@@ -56,10 +56,10 @@ sandboxLib.lib.buildSandbox {
 }
 ```
 
-`buildSandbox` always adds Bash, coreutils, findutils, GNU grep/sed, and
+`buildSandbox` always adds Bash, Nix, coreutils, findutils, GNU grep/sed, and
 `cacert`. The generated `reserved-env` names the fixed runtime variables
 (`PATH`, `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `HOME`, `NIX_REMOTE`,
-`NIX_EXTRA_EXPERIMENTAL_FEATURES`, `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`,
+`NIX_CONFIG`, `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`,
 `NODE_EXTRA_CA_CERTS`, `TMPDIR`), so `nwrap` rejects attempts to override them.
 
 A package may carry an `activation` attribute pointing at a script. The activation
@@ -126,10 +126,9 @@ at any profile path you keep alive yourself.
 
 - The current directory is mounted read-write at `/workspace` and used as the
   working directory.
-- `/nix/store` and `/nix/var/nix/daemon-socket` are mounted read-only. The
-  host's store-provided `nix` is on `PATH`, with `NIX_REMOTE=daemon`. The
-  launcher still checks that host `nix` is in `/nix/store` and that the daemon
-  socket is reachable, then uses its directory on the sandbox `PATH`.
+- `/nix/store` and `/nix/var/nix/daemon-socket` are mounted read-only. The base
+  profile provides `nix` on `PATH`, with `NIX_REMOTE=daemon`; the launcher checks
+  that the daemon socket is reachable.
 - A fresh host temporary directory is mounted as `/home/nixdev`. The disposable
   home is deleted after every run.
 - `unshare` enters a user namespace in which the launcher is root: uid 0 maps
@@ -265,7 +264,6 @@ config comes from Home Manager, a manual `config.toml`, or `--config`.
 | `1` | Usage, config, mount, or I/O error; missing `newuidmap`/`newgidmap` or subordinate IDs |
 | `2` | Nix daemon socket missing or not running |
 | `66` | Activation failed |
-| `127` | No `nix` on `PATH`, or it does not resolve into `/nix/store` |
 | other | The exit status of the command, or `128 + signal` |
 
 ## Sandbox identity database
@@ -297,8 +295,8 @@ just test-integration  # the end-to-end sandbox tests
 ```
 
 Unit tests cover mount/config/env parsing, config resolution, the bwrap argv,
-and nix discovery. `tests/integration.rs` adds two fast process-level tests
-(missing store `nix`, strict config) plus end-to-end tests: daemon access, the
+and the daemon check. `tests/integration.rs` adds a fast process-level test
+(strict config) plus end-to-end tests: daemon access, the
 base profile's tools and shell, user-owned files, argument and exit-status
 fidelity, `--mount` (read-write and read-only), `--env`, config discovery and
 `--config`, reserved environment rejection, home cleanup, activation running as
