@@ -1,9 +1,9 @@
-//! Config files loading
+//! Config file loading.
 //!
-//! Order is `$XDG_CONFIG_HOME/nwrap/config.toml` (or the file given with
-//! `--config`) -> local `.nwrap.toml` -> command-line options. A later source
-//! overrides earlier environment values; mounts append. `--config` replaces
-//! both discovered files.
+//! The config file is `$XDG_CONFIG_HOME/nwrap/config.toml` (or the file given
+//! with `--config`). Command-line options are applied on top: mounts append,
+//! and later environment values override earlier ones. The base profile path is
+//! required and comes only from the config file.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,21 +16,24 @@ use crate::mount::{self, Mount};
 use crate::paths::PathContext;
 use crate::{cli, envs};
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ParsedConfig {
+    base: PathBuf,
     #[serde(default)]
-    pub mounts: Vec<String>,
+    mounts: Vec<String>,
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
 }
 
-/// The merged result of every config source that was read.
+/// The merged result of the config file and command-line options.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    /// Built base profile directory.
+    pub base: PathBuf,
     /// Mount points, in the order `bwrap` should receive them.
     pub mounts: Vec<Mount>,
-    /// Environment variables; later sources overwrite earlier ones.
+    /// Environment variables; command-line values overwrite config ones.
     pub env: BTreeMap<String, String>,
     /// Command to execute. Comes only from the command line.
     pub command: Vec<String>,
@@ -42,18 +45,6 @@ impl Config {
         if let Some(old) = self.env.insert(key.clone(), value.clone()) {
             eprintln!("environment variable {key} overridden {old} -> {value}");
         }
-        Ok(())
-    }
-
-    fn merge(&mut self, config: ParsedConfig) -> Result<()> {
-        for spec in config.mounts {
-            self.mounts.push(mount::parse_spec(spec.as_str(), None)?);
-        }
-
-        for entry in config.env {
-            self.add_env(entry)?;
-        }
-
         Ok(())
     }
 
@@ -83,47 +74,38 @@ fn read(path: &Path) -> Result<ParsedConfig> {
     parse_str(&text, path)
 }
 
-/// Locations consulted when `--config` was not given.
-struct Discovery {
-    user: PathBuf,
-    project: PathBuf,
-}
-
-fn discovery(ctx: &PathContext, options: &cli::Options) -> Result<Discovery> {
-    let user = match &options.config {
+fn config_path(ctx: &PathContext, options: &cli::Options) -> Result<PathBuf> {
+    match &options.config {
         Some(custom_config) => {
             let raw_path = PathBuf::from(custom_config);
             std::path::absolute(raw_path)
-                .map_err(|error| Error::from_io("failed to resolve custom config path", &error))?
+                .map_err(|error| Error::from_io("failed to resolve custom config path", &error))
         }
-        None => ctx.config().to_path_buf(),
-    };
-
-    Ok(Discovery {
-        user,
-        project: ctx.local_config().to_path_buf(),
-    })
+        None => Ok(ctx.config().to_path_buf()),
+    }
 }
 
 pub fn load(options: &cli::Options, ctx: &PathContext) -> Result<Config> {
-    let mut config = Config::default();
+    let path = config_path(ctx, options)?;
+    let parsed = read(&path)?;
 
-    if options.no_config {
-        eprintln!("not loading config from files");
-    } else {
-        let discovery = discovery(ctx, options)?;
+    if !parsed.base.is_absolute() {
+        return Err(Error::new(format!(
+            "config file ({}): base must be an absolute path",
+            path.display()
+        )));
+    }
 
-        config.merge(read(&discovery.user)?)?;
+    let mut config = Config {
+        base: parsed.base,
+        ..Config::default()
+    };
 
-        // `--config` replaces both discovered files, so the project one is not
-        // consulted in that case.
-        if options.config.is_none() && discovery.project.exists() {
-            eprintln!(
-                "Loading local config from {}",
-                discovery.project.to_string_lossy()
-            );
-            config.merge(read(&discovery.project)?)?;
-        }
+    for spec in &parsed.mounts {
+        config.mounts.push(mount::parse_spec(spec, None)?);
+    }
+    for (key, value) in parsed.env {
+        config.add_env((key, value))?;
     }
 
     config.merge_options(options, ctx.cwd())?;
@@ -143,7 +125,6 @@ mod tests {
             mounts: Vec::new(),
             env: Vec::new(),
             config: None,
-            no_config: false,
             command: Vec::new(),
         }
     }
@@ -163,7 +144,11 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_errors() {
-        let error = parse_str(r#"image = "alpine""#, Path::new("/cfg.toml")).err();
+        let error = parse_str(
+            "base = \"/nix/store/base\"\nimage = \"alpine\"",
+            Path::new("/cfg.toml"),
+        )
+        .err();
         assert!(
             error
                 .as_ref()
@@ -176,16 +161,15 @@ mod tests {
     fn environment_values_must_be_strings() {
         assert!(
             parse_str(
-                r"[env]
-PORT = 8080
-",
+                "base = \"/nix/store/base\"\n[env]\nPORT = 8080\n",
                 Path::new("/cfg.toml")
             )
             .is_err()
         );
         assert!(
             parse_str(
-                r#"[env]
+                r#"base = "/nix/store/base"
+[env]
 PORT = "8080"
 "#,
                 Path::new("/cfg.toml")
@@ -195,47 +179,50 @@ PORT = "8080"
     }
 
     #[test]
-    fn empty_config_is_allowed() {
-        assert_eq!(
-            parse_str("", Path::new("/cfg.toml")).ok(),
-            Some(ParsedConfig::default())
+    fn base_is_required() {
+        let error = parse_str("", Path::new("/cfg.toml")).err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("missing field `base`")),
+            "unexpected result: {error:?}"
         );
     }
 
     #[test]
-    fn user_and_project_configs_merge() {
+    fn base_must_be_absolute() {
         let root = tempfile::tempdir().expect("temp dir");
         let ctx = PathContext::test_new(&root);
-        let discovered = discovery(&ctx, &options()).expect("discover configs");
+        write(ctx.config(), "base = \"relative/profile\"\n");
+
+        let error = load(&options(), &ctx);
+
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("base must be an absolute path")),
+            "unexpected result: {error:?}"
+        );
+    }
+
+    #[test]
+    fn config_file_sets_base_mounts_and_env() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let ctx = PathContext::test_new(&root);
         write(
-            &discovered.user,
-            r#"mounts = ["/u:/u:ro"]
+            ctx.config(),
+            r#"base = "/nix/store/base-profile"
+mounts = ["/u:/u:ro"]
 [env]
 U = "u"
-BOTH = "user"
-"#,
-        );
-        write(
-            &discovered.project,
-            r#"mounts = ["/p:/p:rw"]
-[env]
-BOTH = "proj"
-P = "p"
 "#,
         );
 
-        let loaded = load(&options(), &ctx).expect("load configs");
+        let loaded = load(&options(), &ctx).expect("load config");
 
-        assert_eq!(
-            loaded.mounts,
-            vec![
-                mount("/u", "/u", Mode::ReadOnly),
-                mount("/p", "/p", Mode::ReadWrite),
-            ]
-        );
+        assert_eq!(loaded.base, PathBuf::from("/nix/store/base-profile"));
+        assert_eq!(loaded.mounts, vec![mount("/u", "/u", Mode::ReadOnly)]);
         assert_eq!(loaded.env.get("U").map(String::as_str), Some("u"));
-        assert_eq!(loaded.env.get("P").map(String::as_str), Some("p"));
-        assert_eq!(loaded.env.get("BOTH").map(String::as_str), Some("proj"));
     }
 
     #[test]
@@ -251,57 +238,21 @@ P = "p"
     }
 
     #[test]
-    fn missing_project_config_is_not_an_error() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
-        let discovered = discovery(&ctx, &options()).expect("discover configs");
-        write(
-            &discovered.user,
-            r#"[env]
-U = "u"
-"#,
-        );
-
-        let loaded = load(&options(), &ctx).expect("load configs");
-
-        assert_eq!(loaded.env.get("U").map(String::as_str), Some("u"));
-        assert_eq!(loaded.mounts, Vec::new());
-    }
-
-    #[test]
-    fn no_config_skips_discovery() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
-        write(ctx.local_config(), r#"mounts = ["/p:/p"]"#);
-
-        let mut options = options();
-        options.no_config = true;
-
-        assert_eq!(load(&options, &ctx).ok(), Some(Config::default()));
-    }
-
-    #[test]
-    fn explicit_config_replaces_discovery() {
+    fn explicit_config_path_is_used() {
         let root = tempfile::tempdir().expect("temp dir");
         let ctx = PathContext::test_new(&root);
         write(
             ctx.config(),
-            r#"mounts = ["/u:/u"]
+            r#"base = "/nix/store/user-base"
 [env]
 A = "user"
-"#,
-        );
-        write(
-            ctx.local_config(),
-            r#"mounts = ["/p:/p"]
-[env]
-A = "project"
 "#,
         );
         let custom = root.path().join("custom.toml");
         write(
             &custom,
-            r#"mounts = ["/o:/o"]
+            r#"base = "/nix/store/custom-base"
+mounts = ["/o:/o"]
 [env]
 A = "custom"
 "#,
@@ -310,8 +261,9 @@ A = "custom"
         let mut options = options();
         options.config = Some(custom.to_string_lossy().into_owned());
 
-        let loaded = load(&options, &ctx).expect("load configs");
+        let loaded = load(&options, &ctx).expect("load config");
 
+        assert_eq!(loaded.base, PathBuf::from("/nix/store/custom-base"));
         assert_eq!(loaded.mounts, vec![mount("/o", "/o", Mode::ReadWrite)]);
         assert_eq!(loaded.env.get("A").map(String::as_str), Some("custom"));
     }
@@ -338,7 +290,8 @@ A = "custom"
         let ctx = PathContext::test_new(&root);
         write(
             ctx.config(),
-            r#"mounts = ["/cfg:/cfg:ro"]
+            r#"base = "/nix/store/base-profile"
+mounts = ["/cfg:/cfg:ro"]
 [env]
 BOTH = "config"
 ONLY_CONFIG = "1"
@@ -350,7 +303,7 @@ ONLY_CONFIG = "1"
         options.env = vec!["BOTH=cli".to_string(), "ONLY_CLI=1".to_string()];
         options.command = vec!["sh".to_string(), "-c".to_string()];
 
-        let loaded = load(&options, &ctx).expect("load configs");
+        let loaded = load(&options, &ctx).expect("load config");
 
         assert_eq!(
             loaded.mounts,
@@ -369,7 +322,10 @@ ONLY_CONFIG = "1"
     fn relative_mounts_are_rejected_in_config_files() {
         let root = tempfile::tempdir().expect("temp dir");
         let ctx = PathContext::test_new(&root);
-        write(ctx.config(), r#"mounts = ["data:/data"]"#);
+        write(
+            ctx.config(),
+            "base = \"/nix/store/base-profile\"\nmounts = [\"data:/data\"]\n",
+        );
 
         let error = load(&options(), &ctx);
 
@@ -385,12 +341,12 @@ ONLY_CONFIG = "1"
     fn relative_hosts_on_the_command_line_are_expanded() {
         let root = tempfile::tempdir().expect("temp dir");
         let ctx = PathContext::test_new(&root);
+        write(ctx.config(), "base = \"/nix/store/base-profile\"\n");
 
         let mut options = options();
-        options.no_config = true;
         options.mounts = vec!["data:/data".to_string()];
 
-        let loaded = load(&options, &ctx).expect("load configs");
+        let loaded = load(&options, &ctx).expect("load config");
 
         let Mount::Bind { host, .. } = &loaded.mounts[0] else {
             panic!("expected a bind mount");
@@ -402,12 +358,13 @@ ONLY_CONFIG = "1"
     #[test]
     fn tilde_hosts_are_rejected() {
         let root = tempfile::tempdir().expect("temp dir");
+        let ctx = PathContext::test_new(&root);
+        write(ctx.config(), "base = \"/nix/store/base-profile\"\n");
 
         let mut options = options();
-        options.no_config = true;
         options.mounts = vec!["~/.pi:/home/nixdev/.pi".to_string()];
 
-        let error = load(&options, &PathContext::test_new(&root));
+        let error = load(&options, &ctx);
 
         assert!(
             error

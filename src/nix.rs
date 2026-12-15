@@ -1,5 +1,4 @@
-//! Host nix: locating the executable, checking the daemon, and building the
-//! base profile.
+//! Host nix: locating the executable and checking the daemon.
 //!
 //! The sandbox mounts `/nix/store` from the host read-only, so everything the
 //! container runs has to be a store path already. That is why a `nix` from a
@@ -12,11 +11,9 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::bwrap::DAEMON_SOCKET;
-use crate::error::{Error, Result, status_code};
-use crate::paths::PathContext;
+use crate::error::{Error, Result};
 
 const STORE: &str = "/nix/store";
 
@@ -62,7 +59,7 @@ fn find_in(path: &OsStr) -> Result<PathBuf> {
 }
 
 /// Fail early with a distinct status when the daemon everything relies on is
-/// not running: the later `nix build` error would be much less obvious.
+/// not running: the later nix error would be much less obvious.
 pub fn ensure_daemon() -> Result<()> {
     let entries = match fs::read_dir(DAEMON_SOCKET) {
         Ok(entries) => entries,
@@ -70,7 +67,7 @@ pub fn ensure_daemon() -> Result<()> {
             return Err(Error::with_code(
                 format!(
                     "nix daemon socket directory not found: {DAEMON_SOCKET}. \
-                     The launcher relies on a local nix daemon (NIX_REMOTE=daemon). \
+                     The sandbox relies on a local nix daemon (NIX_REMOTE=daemon). \
                      Install one (e.g. 'systemctl enable --now nix-daemon' on the host, \
                      or run 'nix-daemon &' as root) and try again."
                 ),
@@ -101,40 +98,6 @@ pub fn ensure_daemon() -> Result<()> {
         ),
         2,
     ))
-}
-
-/// Build (or reuse) the base profile and return the store path it points at.
-///
-/// Output is inherited rather than captured: on success `--quiet` keeps it
-/// silent, and on failure nix's own message already explains what is wrong.
-pub fn build_base_profile(paths: &PathContext) -> Result<PathBuf> {
-    let flake = paths.flake();
-    let out_link = paths.out_link();
-    if let Some(parent) = out_link.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            Error::from_io(&format!("cannot create {}", parent.display()), &error)
-        })?;
-    }
-
-    let status = Command::new("nix")
-        .args(["build", "--extra-experimental-features"])
-        .arg("nix-command flakes")
-        .args(["--quiet", "--out-link"])
-        .arg(out_link)
-        .arg(format!("{}#sandboxBase", flake.display()))
-        .env("NIX_REMOTE", "daemon")
-        .status()
-        .map_err(|error| Error::from_io("cannot run the base profile build with nix", &error))?;
-    if !status.success() {
-        return Err(Error::silent(status_code(status)));
-    }
-
-    fs::canonicalize(out_link).map_err(|error| {
-        Error::from_io(
-            &format!("cannot resolve the base profile {}", out_link.display()),
-            &error,
-        )
-    })
 }
 
 #[cfg(test)]

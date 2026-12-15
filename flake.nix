@@ -47,15 +47,17 @@
       };
 
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-    in
-    {
-      packages.${system}.default = craneLib.buildPackage (
+
+      package = craneLib.buildPackage (
         commonArgs
         // {
           inherit cargoArtifacts;
           meta.mainProgram = "nwrap";
         }
       );
+    in
+    {
+      packages.${system}.default = package;
 
       checks.${system} = {
         format = craneLib.cargoFmt { inherit (commonArgs) src; };
@@ -82,7 +84,11 @@
           just
         ];
       };
-
       lib.buildSandbox = import ./lib/build-sandbox.nix;
+
+      homeManagerModules.default = import ./home-manager.nix {
+        defaultPackage = package;
+        buildSandbox = import ./lib/build-sandbox.nix;
+      };
     };
 }

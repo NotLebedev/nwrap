@@ -23,8 +23,8 @@ use tempfile::{TempDir, tempdir};
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
 static SANDBOX: OnceLock<Option<Sandbox>> = OnceLock::new();
-/// `bwrap` and `nix build` share the base profile out-link, so runs are
-/// serialized instead of racing.
+/// The shared sandbox config and the fixture base profile are reused, so runs
+/// are serialized instead of racing.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
@@ -38,10 +38,18 @@ fn host_nix_outside_the_store_is_rejected() {
     fs::write(&fake, "#!/bin/sh\nexit 3\n").expect("write fake nix");
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))
         .expect("make the fake nix executable");
+    let xdg = bin.path().join("xdg");
+    fs::create_dir_all(xdg.join("nwrap")).expect("create config directory");
+    fs::write(
+        xdg.join("nwrap/config.toml"),
+        "base = \"/nix/store/base\"\n",
+    )
+    .expect("write config");
 
     let out = Command::new(bin_path())
         .env("PATH", bin.path())
-        .args(["--no-config", "--", "true"])
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--", "true"])
         .output()
         .expect("run nwrap");
 
@@ -57,7 +65,11 @@ fn host_nix_outside_the_store_is_rejected() {
 fn unknown_config_keys_are_rejected() {
     let dir = tempdir().expect("temp dir");
     let config = dir.path().join("config.toml");
-    fs::write(&config, "image = \"alpine:3.22\"\n").expect("write config");
+    fs::write(
+        &config,
+        "base = \"/nix/store/base\"\nimage = \"alpine:3.22\"\n",
+    )
+    .expect("write config");
 
     let out = Command::new(bin_path())
         .args(["--config", path_str(&config), "--", "true"])
@@ -73,7 +85,7 @@ fn unknown_config_keys_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// The base profile the launcher builds from the tools flake
+// The base profile configured in config.toml
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -87,7 +99,7 @@ fn nix_daemon_is_reachable_from_inside() {
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
-        &["--no-config", "--", "nix", "store", "info"],
+        &["--", "nix", "store", "info"],
     );
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -106,7 +118,8 @@ fn base_profile_supplies_tools_and_environment() {
     let probe = concat!(
         "set -e; ",
         "command -v hello; ",
-        "test \"$FIXTURE_BASE_ENV\" = from-base-profile; ",
+        "test \"$NIX_REMOTE\" = daemon; ",
+        "test \"$TMPDIR\" = /tmp; ",
         "test -d /etc/ssl/certs; ",
         "test -L /bin/sh; ",
         "test -L /usr/bin/env; ",
@@ -118,11 +131,7 @@ fn base_profile_supplies_tools_and_environment() {
         "test -w /tmp"
     );
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--no-config", "--", "sh", "-c", probe],
-    );
+    let out = sandbox.run(workspace.path(), tmp.path(), &["--", "sh", "-c", probe]);
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(
@@ -164,11 +173,7 @@ fn activation_runs_as_root_before_the_payload() {
         .env("XDG_CACHE_HOME", sandbox.home.join(".cache"))
         .env("TMPDIR", tmp.path())
         .stdin(Stdio::null())
-        .args([
-            "-c",
-            "umask 077; exec \"$1\" --no-config -- sh -c \"$2\"",
-            "sh",
-        ])
+        .args(["-c", "umask 077; exec \"$1\" -- sh -c \"$2\"", "sh"])
         .arg(bin_path())
         .arg(probe)
         .output()
@@ -187,7 +192,7 @@ fn existing_root_mount_does_not_break_activation() {
         let out = sandbox.run(
             workspace.path(),
             tmp.path(),
-            &["--no-config", "--mount", mount, "--", "true"],
+            &["--mount", mount, "--", "true"],
         );
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     }
@@ -199,106 +204,13 @@ fn base_profile_shell_is_the_configured_interpreter() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
 
-    // The tools fixture selects zsh; the profile exposes it as `shell`.
-    let link = sandbox.home.join(".cache/nwrap/out_link/shell");
-    let shell = fs::canonicalize(&link).expect("resolve the base shell link");
+    // The fixture config selects zsh through the base profile built from
+    // `tests/fixtures/build-sandbox`.
+    let shell = fs::canonicalize(sandbox.base.join("shell")).expect("resolve the base shell link");
     assert!(shell.starts_with("/nix/store"), "{}", shell.display());
     assert_eq!(
         shell.file_name().and_then(|name| name.to_str()),
         Some("zsh")
-    );
-}
-
-#[test]
-#[ignore = "needs a store-based nix with a running daemon, and x86_64"]
-fn build_sandbox_adds_packages_and_environment() {
-    if let Some(reason) = nix_gate() {
-        eprintln!("SKIP: {reason}");
-        return;
-    }
-    let _guard = serialize();
-
-    // `tests/fixtures/build-sandbox` calls lib.buildSandbox with `hello`, zsh,
-    // and FIXTURE_BASE_ENV=from-build-sandbox.
-    let dir = tempdir().expect("temp dir");
-    let out_link = dir.path().join("sandboxBase");
-    let build = Command::new("nix")
-        .args([
-            "build",
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "--quiet",
-        ])
-        .args(["--no-write-lock-file", "--override-input", "sandboxLib"])
-        .arg(format!("path:{REPO}"))
-        .arg("--out-link")
-        .arg(&out_link)
-        .arg(format!(
-            "path:{}#sandboxBase",
-            fixture("build-sandbox").display()
-        ))
-        .env("NIX_REMOTE", "daemon")
-        .output()
-        .expect("run nix build");
-    assert!(build.status.success(), "{}", stderr(&build));
-
-    let profile = fs::canonicalize(&out_link).expect("resolve the profile");
-    assert!(
-        profile.join("bin/hello").exists(),
-        "the extra package is missing"
-    );
-    let shell = fs::canonicalize(profile.join("shell")).expect("resolve the shell link");
-    assert_eq!(
-        shell.file_name().and_then(|name| name.to_str()),
-        Some("zsh")
-    );
-
-    let probe = concat!(
-        "set -e; ",
-        "test \"$TMPDIR\" = /tmp; ",
-        "test \"$FIXTURE_BASE_ENV\" = from-build-sandbox"
-    );
-    let enter = Command::new(profile.join("enter"))
-        .args(["/bin/sh", "-c", probe])
-        .env("TMPDIR", "/not-tmp")
-        .env("FIXTURE_BASE_ENV", "overridden")
-        .output()
-        .expect("run the entrypoint");
-    assert_eq!(enter.status.code(), Some(0), "{}", stderr(&enter));
-}
-
-#[test]
-#[ignore = "needs a store-based nix with a running daemon, and x86_64"]
-fn non_executable_activation_is_a_build_error() {
-    if let Some(reason) = nix_gate() {
-        eprintln!("SKIP: {reason}");
-        return;
-    }
-    let _guard = serialize();
-    let build = Command::new("nix")
-        .args([
-            "build",
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "--no-link",
-            "--no-write-lock-file",
-            "--override-input",
-            "sandboxLib",
-        ])
-        .arg(format!("path:{REPO}"))
-        .arg(format!(
-            "path:{}#invalidActivation",
-            fixture("build-sandbox").display()
-        ))
-        .env("NIX_REMOTE", "daemon")
-        .output()
-        .expect("run nix build");
-
-    assert!(!build.status.success());
-    assert!(
-        stderr(&build).contains("must be an executable regular file"),
-        "{}",
-        stderr(&build)
     );
 }
 
@@ -319,7 +231,6 @@ fn command_arguments_and_exit_code_are_preserved() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--",
             "sh",
             "-c",
@@ -345,7 +256,7 @@ fn files_written_in_the_workspace_belong_to_the_user() {
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
-        &["--no-config", "--", "sh", "-c", ": > created"],
+        &["--", "sh", "-c", ": > created"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 
@@ -375,7 +286,6 @@ fn mount_flag_adds_a_read_write_mount() {
         Path::new(REPO),
         tmp.path(),
         &[
-            "--no-config",
             "--mount",
             &mount,
             "--",
@@ -407,7 +317,6 @@ fn nested_mount_destinations_are_usable() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--mount",
             &mount,
             "--mount",
@@ -441,7 +350,6 @@ fn mount_flag_can_mount_read_only() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--mount",
             &mount,
             "--",
@@ -467,7 +375,6 @@ fn anonymous_mount_is_an_empty_writable_directory() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--mount",
             "/scratch",
             "--",
@@ -491,7 +398,7 @@ fn anonymous_mounts_reject_read_only() {
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
-        &["--no-config", "--mount", "/scratch:ro", "--", "true"],
+        &["--mount", "/scratch:ro", "--", "true"],
     );
 
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -524,7 +431,6 @@ fn anonymous_tmpfs_hides_the_host_directory() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--mount",
             &outer_mount,
             "--mount",
@@ -567,7 +473,6 @@ fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--mount",
             &outer_mount,
             "--mount",
@@ -604,7 +509,6 @@ fn environment_flag_sets_a_variable() {
         workspace.path(),
         tmp.path(),
         &[
-            "--no-config",
             "--env",
             "GREETING=hello",
             "--",
@@ -631,16 +535,15 @@ fn config_flag_uses_the_given_file() {
     let workspace = tempdir().expect("workspace");
     let dir = tempdir().expect("config directory");
     let config = dir.path().join("my-config.toml");
-    fs::write(&config, "[env]\nGREETING = \"from-config\"\n").expect("write the config");
-
     fs::write(
-        workspace.path().join(".nwrap.toml"),
-        "[env]\nGREETING = \"from-project\"\n",
+        &config,
+        format!(
+            "base = \"{}\"\n[env]\nGREETING = \"from-config\"\n",
+            sandbox.base.display()
+        ),
     )
-    .expect("write the project config");
+    .expect("write the config");
 
-    // `--config` replaces every discovered file, so the project config above
-    // must be ignored and the value can only come from the given file.
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
@@ -661,9 +564,9 @@ fn config_flag_uses_the_given_file() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn user_config_is_discovered() {
-    let Some(_sandbox) = sandbox() else { return };
+    let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
-    let home = home_with_config();
+    let home = home_with_config(&sandbox.base);
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
 
@@ -687,62 +590,31 @@ fn user_config_is_discovered() {
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn project_config_overrides_the_user_config() {
-    let Some(_sandbox) = sandbox() else { return };
+fn config_rejects_base_reserved_environment() {
+    let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
-    let home = home_with_config();
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
+    let dir = tempdir().expect("config directory");
+    let config = dir.path().join("bad.toml");
     fs::write(
-        workspace.path().join(".nwrap.toml"),
-        "[env]\nGREETING = \"from-project\"\n",
+        &config,
+        format!(
+            "base = \"{}\"\n[env]\nHOME = \"/tmp\"\n",
+            sandbox.base.display()
+        ),
     )
-    .expect("write the project config");
+    .expect("write the config");
 
-    let out = run_with_home(
-        home.path(),
+    let out = sandbox.run(
         workspace.path(),
         tmp.path(),
-        &["--", "sh", "-c", r#"printf "%s" "$GREETING""#],
+        &["--config", path_str(&config), "--", "true"],
     );
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(stdout(&out), "from-project");
-    let stderr = stderr(&out);
-    assert!(stderr.contains("Loading local config from "), "{stderr}");
-}
-
-#[test]
-#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn no_config_ignores_discovered_config() {
-    let Some(_sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let home = home_with_config();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
-    fs::write(
-        workspace.path().join(".nwrap.toml"),
-        "[env]\nGREETING = \"from-project\"\n",
-    )
-    .expect("write the project config");
-
-    let out = run_with_home(
-        home.path(),
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--no-config",
-            "--",
-            "sh",
-            "-c",
-            r#"printf "greeting=%s" "$GREETING"; test ! -e /mounted"#,
-        ],
-    );
-
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(stdout(&out), "greeting=");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("not loading config from files"),
+        stderr(&out).contains("set by the sandbox base"),
         "{}",
         stderr(&out)
     );
@@ -761,7 +633,7 @@ fn sandbox_home_is_removed_after_the_run() {
     let workspace = tempdir().expect("workspace");
     fs::write(tmp.path().join("keep.txt"), "user data").expect("write the keep file");
 
-    let out = sandbox.run(workspace.path(), tmp.path(), &["--no-config", "--", "true"]);
+    let out = sandbox.run(workspace.path(), tmp.path(), &["--", "true"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 
     let mut leftovers = Vec::new();
@@ -788,26 +660,32 @@ fn sandbox_home_is_removed_after_the_run() {
 // Harness
 // ---------------------------------------------------------------------------
 
-/// One shared sandbox: a private HOME holding only the tools flake fixture and
-/// a warm base profile so the individual tests stay cheap.
+/// One shared sandbox: a private HOME holding a config that points at the
+/// fixture base profile.
 struct Sandbox {
     _root: TempDir,
     home: PathBuf,
+    base: PathBuf,
 }
 
 impl Sandbox {
     fn start() -> Self {
         let root = tempdir().expect("sandbox root");
         let home = root.path().join("home");
-        copy_text_tree(
-            &fixture("home/.config/nwrap/tools"),
-            &home.join(".config/nwrap/tools"),
-        );
+        let base = build_fixture_base();
+        let config = home.join(".config/nwrap/config.toml");
+        fs::create_dir_all(config.parent().expect("config parent"))
+            .expect("create config directory");
+        fs::write(&config, format!("base = \"{}\"\n", base.display())).expect("write config");
 
-        let sandbox = Self { _root: root, home };
+        let sandbox = Self {
+            _root: root,
+            home,
+            base,
+        };
         let tmp = sandbox.home.join("warm-up");
         fs::create_dir_all(&tmp).expect("create the warm-up TMPDIR");
-        let warm_up = sandbox.run(Path::new(REPO), &tmp, &["--no-config", "--", "true"]);
+        let warm_up = sandbox.run(Path::new(REPO), &tmp, &["--", "true"]);
         assert!(
             warm_up.status.success(),
             "warm-up run failed: {}",
@@ -819,6 +697,33 @@ impl Sandbox {
     fn run(&self, cwd: &Path, tmp: &Path, args: &[&str]) -> Output {
         run_with_home(&self.home, cwd, tmp, args)
     }
+}
+
+/// Build the profile from `tests/fixtures/build-sandbox` against this checkout.
+fn build_fixture_base() -> PathBuf {
+    let build = Command::new("nix")
+        .args([
+            "build",
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "--no-link",
+            "--no-write-lock-file",
+            "--override-input",
+            "sandboxLib",
+        ])
+        .arg(format!("path:{REPO}"))
+        .arg("--print-out-paths")
+        .arg(format!(
+            "path:{}#sandboxBase",
+            fixture("build-sandbox").display()
+        ))
+        .env("NIX_REMOTE", "daemon")
+        .output()
+        .expect("run nix build");
+    assert!(build.status.success(), "{}", stderr(&build));
+    let path = PathBuf::from(stdout(&build).trim());
+    fs::canonicalize(&path)
+        .unwrap_or_else(|error| panic!("cannot resolve {}: {error}", path.display()))
 }
 
 /// Run the launcher with a HOME other than the shared sandbox one.
@@ -910,10 +815,10 @@ fn nix_gate() -> Option<String> {
     None
 }
 
-/// A HOME that also has the user config fixture, for config discovery tests.
-fn home_with_config() -> TempDir {
+/// A HOME that has a user config fixture pointing at the shared base profile.
+fn home_with_config(base: &Path) -> TempDir {
     let home = tempdir().expect("user home");
-    copy_text_tree(&fixture("home"), home.path());
+    copy_text_tree(&fixture("home"), home.path(), base);
     home
 }
 
@@ -933,7 +838,7 @@ fn launcher(home: &Path, cwd: &Path, tmp: &Path) -> Command {
 
 /// Copy a fixture tree, substituting the placeholders documented in
 /// `tests/fixtures/README.md` so the fixtures work in a checkout anywhere.
-fn copy_text_tree(source: &Path, target: &Path) {
+fn copy_text_tree(source: &Path, target: &Path, base: &Path) {
     fs::create_dir_all(target).expect("create a fixture directory");
     for entry in fs::read_dir(source)
         .expect("read a fixture directory")
@@ -942,11 +847,11 @@ fn copy_text_tree(source: &Path, target: &Path) {
         let from = entry.path();
         let to = target.join(entry.file_name());
         if entry.file_type().expect("fixture entry type").is_dir() {
-            copy_text_tree(&from, &to);
+            copy_text_tree(&from, &to, base);
         } else {
             let text = fs::read_to_string(&from).expect("read a fixture file");
             let text = text
-                .replace("@SANDBOX_LIB@", REPO)
+                .replace("@BASE_PROFILE@", path_str(base))
                 .replace("@MOUNT_FIXTURE@", path_str(&fixture("mount")));
             fs::write(&to, text).expect("write a fixture file");
         }

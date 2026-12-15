@@ -1,6 +1,6 @@
 //! Launcher for the bubblewrap/Nix sandbox: parses the CLI and the config
-//! files, resolves them into a `Config`, builds the base profile, and runs
-//! `bwrap` with the resolved arguments.
+//! file, resolves them into a `Config`, and runs `bwrap` with the resolved
+//! arguments.
 
 mod bwrap;
 mod cli;
@@ -40,15 +40,18 @@ fn run() -> Result<ExitCode> {
     let paths = PathContext::from_env()?;
     let config = config::load(&options, &paths)?;
 
+    let reserved = envs::reserved_from_profile(&config.base)?;
+    envs::validate_reserved(&config.env, &reserved)?;
+
     let nix = nix::find_executable()?;
     nix::ensure_daemon()?;
 
     // The sandbox identities are environment prerequisites; check them before
-    // the comparatively slow profile build.
+    // touching the base profile.
     let identity = userns::current()?;
     userns::ensure_helpers()?;
 
-    let sandbox_base = nix::build_base_profile(&paths)?;
+    let sandbox_base = config.base.clone();
     let shell = resolve_shell(&sandbox_base)?;
     let home = SandboxHome::create()?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -74,6 +77,12 @@ fn run() -> Result<ExitCode> {
 
 /// The base profile's `shell` is the default command inside the sandbox.
 fn resolve_shell(sandbox_base: &Path) -> Result<PathBuf> {
+    if !sandbox_base.is_dir() {
+        return Err(Error::new(format!(
+            "base profile is not a directory: {}",
+            sandbox_base.display()
+        )));
+    }
     let shell = sandbox_base.join("shell");
     fs::canonicalize(&shell).map_err(|error| {
         Error::from_io(

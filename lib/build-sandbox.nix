@@ -1,7 +1,6 @@
 {
   pkgs,
   packages ? [ ],
-  env ? { },
   interactiveShell ? pkgs.bashInteractive,
 }:
 let
@@ -16,22 +15,13 @@ let
     NODE_EXTRA_CA_CERTS = caBundle;
     TMPDIR = "/tmp";
   };
-  reservedEnv = [ "PATH" ] ++ builtins.attrNames fixedEnv;
-  customEnv =
-    if !builtins.isAttrs env then
-      throw "buildSandbox: env must be an attribute set"
-    else
-      let
-        names = builtins.attrNames env;
-        invalidNames = builtins.filter (name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name == null) names;
-        reservedNames = builtins.filter (name: builtins.elem name reservedEnv) names;
-      in
-      if invalidNames != [ ] then
-        throw "buildSandbox: invalid environment variable names: ${builtins.concatStringsSep ", " invalidNames}"
-      else if reservedNames != [ ] then
-        throw "buildSandbox: env cannot set launcher-owned variables: ${builtins.concatStringsSep ", " reservedNames}"
-      else
-        env;
+  # The launcher rejects config and --env names listed in this file.
+  reservedEnv = [
+    "PATH"
+    "NWRAP_UID"
+    "NWRAP_GID"
+    "NWRAP_USER"
+  ] ++ builtins.attrNames fixedEnv;
   exports =
     values:
     lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") values;
@@ -122,7 +112,6 @@ let
   # Executes the payload as the invoking user with the configured environment.
   enter = pkgs.writeShellScript "nwrap-enter" ''
     set -euo pipefail
-    ${builtins.concatStringsSep "\n" (exports customEnv)}
     ${builtins.concatStringsSep "\n" (exports fixedEnv)}
     exec "$@"
   '';
@@ -151,6 +140,7 @@ let
       install -m755 ${entry} "$out/entry"
       install -m755 ${enter} "$out/enter"
       ln -sf ${shellExe} "$out/shell"
+      printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
     '';
   };
 in

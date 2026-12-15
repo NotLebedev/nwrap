@@ -26,13 +26,9 @@ pub struct Options {
     #[arg(long = "env", value_name = "KEY=VALUE")]
     pub env: Vec<String>,
 
-    /// Config file to use instead of the discovered ones
-    #[arg(long, value_name = "PATH", conflicts_with = "no_config")]
+    /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.toml`
+    #[arg(long, value_name = "PATH")]
     pub config: Option<String>,
-
-    /// Ignore config files, including the project one
-    #[arg(long)]
-    pub no_config: bool,
 
     /// Command to run inside the sandbox; everything after `--`
     #[arg(last = true, value_name = "COMMAND")]

@@ -1,5 +1,5 @@
 {
-  description = "Fixture: a caller of lib.buildSandbox with an extra package, variable, and shell";
+  description = "Fixture: a caller of lib.buildSandbox with an extra package and shell";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -15,14 +15,16 @@
       packages.x86_64-linux.sandboxBase = sandboxLib.lib.buildSandbox {
         inherit pkgs;
         interactiveShell = pkgs.zsh;
-        packages = [ pkgs.hello ];
-        env = { FIXTURE_BASE_ENV = "from-build-sandbox"; };
-      };
-      packages.x86_64-linux.invalidActivation = sandboxLib.lib.buildSandbox {
-        inherit pkgs;
         packages = [
-          (pkgs.hello // {
-            activation = pkgs.writeText "invalid-activation" "echo not executable";
+          pkgs.hello
+          ((pkgs.runCommand "activation-fixture" { } ''
+            mkdir -p "$out"
+          '') // {
+            activation = pkgs.writeShellScript "activation-fixture-script" ''
+              set -eu
+              printf '%s:%s\n' "$(id -u)" "$(id -g)" > /run/nwrap/activation-id
+              printf 'activated\n' > /etc/nwrap-activation
+            '';
           })
         ];
       };

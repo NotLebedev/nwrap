@@ -50,7 +50,7 @@ const MOUNT_DIRS: &[&str] = &[
 pub struct Layout {
     /// Directory containing the resolved `nix` executable.
     pub nix_bin_dir: PathBuf,
-    /// Built base profile (`sandboxBase`) with `bin`, `etc`, `activate`,
+    /// Base profile directory from `config.toml` with `bin`, `etc`, `activate`,
     /// `enter`, `entry` and `shell`.
     pub sandbox_base: PathBuf,
     /// Target of `sandboxBase/shell`; the default command inside the sandbox.
@@ -397,6 +397,7 @@ mod tests {
 
     fn plan(command: &[&str]) -> Config {
         Config {
+            base: PathBuf::from("/nix/store/base-profile"),
             mounts: vec![
                 Mount::Bind {
                     host: "/home/u/.pi".to_string(),

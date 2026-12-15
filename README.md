@@ -1,8 +1,8 @@
 # nwrap
 
 A Rust launcher for running commands inside a small, disposable, rootless
-[bubblewrap] sandbox. The sandbox shares the host Nix store and daemon. A fixed
-user tools flake provides its runtime, tools, certificates, and default
+[bubblewrap] sandbox. The sandbox shares the host Nix store and daemon. A
+configured base profile provides its runtime, tools, certificates, and default
 interactive shell. Project dev shells are opt-in: run `nix develop` explicitly
 inside the sandbox when you want one.
 
@@ -15,69 +15,52 @@ nix build            # ./result/bin/nwrap (LTO, stripped)
 cargo build          # while working on the code
 ```
 
-## Fixed base
+## Base profile
 
 `bwrap` starts with an empty, writable tmpfs as its root, which plays the role
 of the old `FROM scratch` image. Everything the sandbox sees is bind-mounted in
-by the launcher; nothing is stored in an image and there is no image option. At
-start-up the launcher builds this host flake:
+by the launcher; nothing is stored in an image and there is no image option.
 
-```text
-$XDG_CONFIG_HOME/nwrap/tools#sandboxBase
+The base profile is a store path recorded in `config.toml`:
+
+```toml
+base = "/nix/store/…-nwrap-sandbox-base"
 ```
 
-`XDG_CONFIG_HOME` defaults to `~/.config`, so the usual location is
-`~/.config/nwrap/tools`.
-
-There are no base-flake, home-directory, or base-environment overrides. The
-flake must expose `packages.<system>.sandboxBase` with:
+`nwrap` does not build anything. It reads `base` and mounts that directory at
+`/run/nwrap/profile`. The profile must contain:
 
 - `bin/` — tools added to `PATH` and mounted at `/run/nwrap/profile/bin`;
 - `etc/` — symlinked into the sandbox's `/etc` at start-up (the CA
   certificates live in `etc/ssl/certs`);
+- `reserved-env` — optional list of environment variable names that the
+  launcher must not let users override, one per line;
 - executable `entry` — the sandbox entrypoint, started as sandbox root;
-- executable `enter` — exports the configured environment and `exec`s the
-  payload as the invoking user;
+- executable `enter` — exports the fixed environment and `exec`s the payload as
+  the invoking user;
 - executable `shell` — the selected interactive shell, used if no command is
   given;
 
-This repository exposes `lib.buildSandbox` for creating that profile. It owns
-the common runtime packages, CA setup, activation, entrypoint, and shell link.
-`interactiveShell` accepts a Nix package and defaults to `pkgs.bashInteractive`;
-the selected executable is linked as `$out/shell`. Callers provide only extra
-`packages` and `env`:
+`lib.buildSandbox` creates that profile. It owns the common runtime packages,
+CA setup, activation, entrypoint, and shell link. `interactiveShell` accepts a
+Nix package and defaults to `pkgs.bashInteractive`; the selected executable is
+linked as `$out/shell`. Callers provide only extra `packages`:
 
 ```nix
-{
-  inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    sandboxLib.url = "path:/path/to/docker-with-nix-sandbox";
-    sandboxLib.inputs.nixpkgs.follows = "nixpkgs";
-  };
-
-  outputs = { nixpkgs, sandboxLib, ... }:
-    let
-      pkgs = nixpkgs.legacyPackages.x86_64-linux;
-    in {
-      packages.x86_64-linux.sandboxBase =
-        sandboxLib.lib.buildSandbox {
-          inherit pkgs;
-          interactiveShell = pkgs.zsh; # optional; defaults to Bash
-          packages = with pkgs; [
-            git direnv ripgrep fd jq curl tree neovim pi-coding-agent
-          ];
-          env = { EDITOR = "nvim"; };
-        };
-    };
+sandboxLib.lib.buildSandbox {
+  inherit pkgs;
+  interactiveShell = pkgs.zsh; # optional; defaults to Bash
+  packages = with pkgs; [
+    git direnv ripgrep fd jq curl tree neovim pi-coding-agent
+  ];
 }
 ```
 
 `buildSandbox` always adds Bash, coreutils, findutils, GNU grep/sed, and
-`cacert`; it refuses to override `PATH` or the fixed runtime variables
-(`HOME`, `NIX_REMOTE`, `NIX_EXTRA_EXPERIMENTAL_FEATURES`, `SSL_CERT_FILE`,
-`NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`). Pin nixpkgs in
-`flake.lock` so tools do not drift. The built profile is retained through
-`$XDG_CACHE_HOME/nwrap/out_link` (`~/.cache/nwrap/out_link` by default).
+`cacert`. The generated `reserved-env` names the fixed runtime variables
+(`PATH`, `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `HOME`, `NIX_REMOTE`,
+`NIX_EXTRA_EXPERIMENTAL_FEATURES`, `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`,
+`NODE_EXTRA_CA_CERTS`, `TMPDIR`), so `nwrap` rejects attempts to override them.
 
 A package may carry an `activation` attribute pointing at a script. The activation
 phase runs these scripts in package-name order as sandbox root before the payload.
@@ -85,12 +68,68 @@ It has a fixed environment (`PATH` from the profile, `HOME=/root`) and zero
 capabilities, sees nothing of the configured environment, and writes its output to
 stderr.
 
+## Home Manager module
+
+The flake exposes a Home Manager module (`homeManagerModules.default`) that
+builds the base profile, installs `nwrap`, and writes
+`~/.config/nwrap/config.toml`:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nwrap.url = "path:/path/to/docker-with-nix-sandbox";
+  };
+
+  outputs = { nixpkgs, home-manager, nwrap, ... }:
+    home-manager.lib.homeManagerConfiguration {
+      pkgs = import nixpkgs { system = "x86_64-linux"; };
+      modules = [
+        nwrap.homeManagerModules.default
+        ({ config, pkgs, ... }: {
+          programs.nwrap = {
+            enable = true;
+            interactiveShell = pkgs.zsh;
+            packages = with pkgs; [
+              git direnv ripgrep fd jq curl tree neovim pi-coding-agent
+            ];
+            mounts = [
+              "${config.home.homeDirectory}/.pi:/home/nixdev/.pi"
+              "/srv/cache:/cache:ro"
+            ];
+            env = {
+              EDITOR = "nvim";
+            };
+          };
+        })
+      ];
+    };
+```
+
+`programs.nwrap` options:
+
+| Option | Meaning |
+|---|---|
+| `enable` | Install `nwrap` and write the config file |
+| `package` | The `nwrap` package from this flake (can be overridden) |
+| `packages` | Extra packages added to the base profile |
+| `interactiveShell` | Shell used when no command is given (default: Bash) |
+| `mounts` | Bind mount specs in `HOST:CONTAINER[:ro\|rw]` form |
+| `env` | Environment variables set inside the sandbox |
+
+The generated config file is a store derivation whose text contains the base
+profile path, so the Home Manager generation keeps the profile in its closure
+and garbage collection cannot remove it. A hand-written `config.toml` can point
+at any profile path you keep alive yourself.
+
 ## Runtime
 
 - The current directory is mounted read-write at `/workspace` and used as the
   working directory.
 - `/nix/store` and `/nix/var/nix/daemon-socket` are mounted read-only. The
-  host's store-provided `nix` is on `PATH`, with `NIX_REMOTE=daemon`.
+  host's store-provided `nix` is on `PATH`, with `NIX_REMOTE=daemon`. The
+  launcher still checks that host `nix` is in `/nix/store` and that the daemon
+  socket is reachable, then uses its directory on the sandbox `PATH`.
 - A fresh host temporary directory is mounted as `/home/nixdev`. The disposable
   home is deleted after every run.
 - `unshare` enters a user namespace in which the launcher is root: uid 0 maps
@@ -112,8 +151,8 @@ stderr.
 - `TERM` is forwarded only when both stdin and stdout are terminals; the
   launcher survives Ctrl-C to clean up afterwards.
 - The environment is cleared with `--clearenv` and rebuilt: config and `--env`
-  values first, then the base values, so mounts, config, and `--env` cannot
-  repoint `TMPDIR`, the CA bundle, `HOME`, `PATH`, or the nix daemon settings.
+  values first, then the base values. Names owned by the base profile are
+  rejected before the run.
 
 ### What is mounted
 
@@ -169,7 +208,7 @@ nwrap -- pi --version
 # Opt into this project's devShell explicitly
 nwrap -- nix develop --command sh -c 'echo in devShell'
 
-# Project-specific mounts and environment values
+# Per-run mounts and environment values
 nwrap --mount "$HOME/.pi:/home/nixdev/.pi" --mount '/tmp/cache:/cache:ro' \
   --env EDITOR=vim -- env
 ```
@@ -177,9 +216,8 @@ nwrap --mount "$HOME/.pi:/home/nixdev/.pi" --mount '/tmp/cache:/cache:ro' \
 | Option | Meaning |
 |---|---|
 | `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:rw]` for an anonymous volume |
-| `--env <KEY=VALUE>` | Extra environment value, repeatable; names must be valid shell identifiers, and launcher-owned variables (`PATH`, `HOME`, `NWRAP_*`) are rejected |
-| `--config <PATH>` | Use this TOML file instead of the discovered ones |
-| `--no-config` | Ignore user and project config; the fixed base still loads |
+| `--env <KEY=VALUE>` | Extra environment value, repeatable; names must be valid shell identifiers, and names reserved by the base profile are rejected |
+| `--config <PATH>` | Use this TOML file instead of `$XDG_CONFIG_HOME/nwrap/config.toml` |
 | `-- <COMMAND>...` | Command to run in the sandbox (default: the base shell) |
 
 On the command line, a mount host may be relative; it is resolved against the
@@ -199,16 +237,13 @@ entries become part of the sandbox.
 ## Configuration
 
 The launcher reads `$XDG_CONFIG_HOME/nwrap/config.toml` (default
-`~/.config/nwrap/config.toml`) and `./.nwrap.toml`. The user config must exist;
-a missing file is an error. The project file is optional. Project mounts are
-appended to user mounts; project environment values override user values;
-`--mount`/`--env` come last. `--config` replaces both discovered files.
-Informational messages (`not loading config from files`, `Loading local
-config from …`, and environment overrides) go to stderr; stdout is reserved for
-the command.
+`~/.config/nwrap/config.toml`). The file must exist; a missing file is an
+error. `--config` uses a different file instead. `--mount` and `--env` are
+applied after the config file: mounts append and environment values override.
 
 ```toml
-# User or project configuration: only these two keys exist.
+# All three keys are optional except base.
+base = "/nix/store/…-nwrap-sandbox-base"
 mounts = [
   "/home/<user>/.pi:/home/nixdev/.pi",
   "/srv/cache:/cache:ro",
@@ -218,8 +253,9 @@ mounts = [
 EDITOR = "nvim"
 ```
 
-Unknown keys, non-string values, and malformed mount specs are errors, not
-warnings.
+`base` must be an absolute path. Unknown keys, non-string values, and malformed
+mount specs are errors, not warnings. There is no project-local config: the
+config comes from Home Manager, a manual `config.toml`, or `--config`.
 
 ## Exit status
 
@@ -242,25 +278,16 @@ look up the current user work. There is no `/etc/gitconfig`: set
 
 ## Caveats
 
-The tools flake consumes this repository as a `path:` input, and Nix pins path
-inputs by NAR hash. Editing the checkout therefore breaks the next start with:
-
-```text
-error: NAR hash mismatch in input 'path:/path/to/docker-with-nix-sandbox?narHash=…'
-```
-
-Refresh the input, then retry:
-
-```sh
-cd ~/.config/nwrap/tools && nix flake lock --update-input sandboxLib
-```
-
 The launcher needs privileged `newuidmap` and `newgidmap` helpers — setuid root,
 or carrying `cap_setuid`/`cap_setgid` file capabilities as Determinate Nix ships
 them — plus a subordinate ID range for the invoking user in `/etc/subuid` and
 `/etc/subgid`. The user namespace maps uid 0 to the first subordinate ID, so one
 ID is enough; a typical `user:100000:65536` entry works. `bwrap`, `unshare`, and
 `setpriv` come from the base profile, not from the host `PATH`.
+
+If you manage `config.toml` by hand, keep the base profile path alive yourself
+(for example with a GC root). With the Home Manager module this is automatic:
+the generated config derivation retains the profile.
 
 ## Tests
 
@@ -273,20 +300,21 @@ Unit tests cover mount/config/env parsing, config resolution, the bwrap argv,
 and nix discovery. `tests/integration.rs` adds two fast process-level tests
 (missing store `nix`, strict config) plus end-to-end tests: daemon access, the
 base profile's tools and shell, user-owned files, argument and exit-status
-fidelity, `--mount` (read-write and read-only), `--env`, the config sources,
-`--no-config`, home cleanup, activation running as sandbox root before the payload,
-and `buildSandbox` itself.
+fidelity, `--mount` (read-write and read-only), `--env`, config discovery and
+`--config`, reserved environment rejection, home cleanup, activation running as
+sandbox root before the payload, and building the fixture profile through
+`lib.buildSandbox`.
 
 The end-to-end tests are `#[ignore]`d and print a `SKIP:` line unless the host
 has `bwrap`, privileged `newuidmap`/`newgidmap` with a subordinate ID range, a
 store-based `nix` with a running daemon, and `x86_64`.
 Fixtures live in `tests/fixtures` (see its `README.md`): `home/` is a mocked
-`$HOME` holding the tools flake and a user `config.toml`, `build-sandbox/` is a
-flake calling `lib.buildSandbox`, and `mount/` is a directory the mount tests
-bind into the sandbox. Each test run evaluates the base profile against the
-working tree, so a stale `sandboxLib` pin cannot hide a change: fixture flakes
-take `@SANDBOX_LIB@` substituted with this checkout, and `buildSandbox` is
-built with `--no-write-lock-file --override-input sandboxLib path:<checkout>`.
+`$HOME` holding a user `config.toml`, `build-sandbox/` is a flake calling
+`lib.buildSandbox`, and `mount/` is a directory the mount tests bind into the
+sandbox. Each test run evaluates the base profile against the working tree, so a
+stale `sandboxLib` pin cannot hide a change: fixture flakes take `@SANDBOX_LIB@`
+substituted with this checkout, and `buildSandbox` is built with
+`--no-write-lock-file --override-input sandboxLib path:<checkout>`.
 
 ## Development
 
@@ -295,4 +323,3 @@ from the host `PATH`, as it does for the launcher itself. `just check`
 runs formatting, Clippy (`-D warnings`), and the tests; `just nix-check` runs
 the same gates through the flake, and `just nix-build` builds the release
 binary.
-
