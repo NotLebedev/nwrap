@@ -14,6 +14,11 @@ let
     NIX_SSL_CERT_FILE = caBundle;
     NODE_EXTRA_CA_CERTS = caBundle;
     TMPDIR = "/tmp";
+    # Prevent host session setup in interactive shells from replacing the
+    # sandbox PATH with host-only directories.
+    __NIXOS_SET_ENVIRONMENT_DONE = "1";
+    __NIX_DARWIN_SET_ENVIRONMENT_DONE = "1";
+    __HM_SESS_VARS_SOURCED = "1";
   };
   # The launcher rejects config and --env names listed in this file.
   reservedEnv = [
