@@ -7,7 +7,6 @@ let
   lib = pkgs.lib;
   caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   fixedEnv = {
-    HOME = "/home/nixdev";
     NIX_REMOTE = "daemon";
     NIX_CONFIG = "experimental-features = nix-command flakes";
     SSL_CERT_FILE = caBundle;
@@ -23,6 +22,7 @@ let
   # The launcher rejects config and --env names listed in this file.
   reservedEnv = [
     "PATH"
+    "HOME"
     "NWRAP_UID"
     "NWRAP_GID"
     "NWRAP_USER"
@@ -78,8 +78,8 @@ let
     # The sandbox has no NSS database. Describe the only two identities that
     # exist inside the namespace, so `getent`, `git`, and friends work.
     if [ ! -e /etc/passwd ]; then
-      printf 'root:x:0:0::/root:/run/nwrap/profile/bin/sh\n%s:x:%s:%s::${fixedEnv.HOME}:/run/nwrap/profile/bin/sh\n' \
-        "''${NWRAP_USER:-nixdev}" "$NWRAP_UID" "$NWRAP_GID" > /etc/passwd
+      printf 'root:x:0:0::/root:/run/nwrap/profile/bin/sh\n%s:x:%s:%s::%s:/run/nwrap/profile/bin/sh\n' \
+        "''${NWRAP_USER:-nixdev}" "$NWRAP_UID" "$NWRAP_GID" "''${NWRAP_HOME:-/home/nixdev}" > /etc/passwd
     fi
     if [ ! -e /etc/group ]; then
       printf 'root:x:0:\n%s:x:%s:\n' "''${NWRAP_USER:-nixdev}" "$NWRAP_GID" > /etc/group
@@ -95,6 +95,7 @@ let
     profile=$(cd "$(dirname "$0")" && pwd -P)
     uid=$NWRAP_UID
     gid=$NWRAP_GID
+    home=$HOME
 
     # Activation runs with a fixed environment and no capabilities at all, so a
     # repository's configuration cannot steer it or bypass file permissions.
@@ -102,6 +103,7 @@ let
     # its own exit code.
     if ! env -i PATH="$profile/bin" HOME=/root \
       NWRAP_UID="$uid" NWRAP_GID="$gid" NWRAP_USER="''${NWRAP_USER:-}" \
+      NWRAP_HOME="$home" \
       ${lib.getExe' pkgs.util-linux "setpriv"} \
       --reuid 0 --regid 0 --clear-groups \
       --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \

@@ -52,14 +52,18 @@ fn run() -> Result<ExitCode> {
 
     let sandbox_base = config.base.clone();
     let shell = resolve_shell(&sandbox_base)?;
-    let home = SandboxHome::create()?;
+    let host_home = host_home()?;
+    let workspace_target = bwrap::workspace_target(paths.cwd(), &host_home);
+    let sandbox_home = SandboxHome::create()?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let layout = Layout {
         sandbox_base,
         shell,
-        sandbox_home: home.path().to_path_buf(),
+        home: host_home,
+        sandbox_home: sandbox_home.path().to_path_buf(),
         workspace: paths.cwd().to_path_buf(),
+        workspace_target,
     };
 
     let term = std::env::var("TERM").ok();
@@ -88,4 +92,17 @@ fn resolve_shell(sandbox_base: &Path) -> Result<PathBuf> {
             &error,
         )
     })
+}
+
+/// The host home path becomes the sandbox HOME and the mount point for the
+/// disposable home, so paths under it keep the same absolute location.
+fn host_home() -> Result<PathBuf> {
+    let home = std::env::home_dir().ok_or_else(|| Error::new("HOME is not set"))?;
+    if !home.is_absolute() || home == Path::new("/") {
+        return Err(Error::new(format!(
+            "HOME must be an absolute path other than /, got {}",
+            home.display()
+        )));
+    }
+    Ok(home)
 }

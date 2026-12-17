@@ -282,20 +282,18 @@ fn nested_mount_destinations_are_usable() {
     let tmp = tempdir().expect("temp dir");
     let host = tempdir().expect("host directory");
     let workspace = tempdir().expect("workspace");
-    let mount = format!("{}:/home/nixdev/nested/deep", host.path().display());
+    let home = path_str(&sandbox.home);
+    let deep = format!("{home}/nested/deep");
+    let anon = format!("{home}/nested/anon");
+    let mount = format!("{}:{deep}", host.path().display());
+    let probe =
+        format!("echo mounted > {deep}/file; echo volume > {anon}/file; test -s {anon}/file");
 
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
         &[
-            "--mount",
-            &mount,
-            "--mount",
-            "/home/nixdev/nested/anon",
-            "--",
-            "sh",
-            "-c",
-            "echo mounted > /home/nixdev/nested/deep/file; echo volume > /home/nixdev/nested/anon/file; test -s /home/nixdev/nested/anon/file",
+            "--mount", &mount, "--mount", &anon, "--", "sh", "-c", &probe,
         ],
     );
 
@@ -595,6 +593,62 @@ fn config_rejects_base_reserved_environment() {
 // Disposable home
 // ---------------------------------------------------------------------------
 
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn sandbox_home_and_user_match_the_host() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let workspace = tempdir().expect("workspace");
+    let user = Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("read the host user name");
+    let user = String::from_utf8_lossy(&user.stdout).trim().to_owned();
+
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &[
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s|%s|%s' "$HOME" "$(id -un)" "$(grep "^$(id -un):" /etc/passwd | cut -d: -f6)""#,
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let home = path_str(&sandbox.home);
+    assert_eq!(stdout(&out), format!("{home}|{user}|{home}"));
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn workspace_inside_home_keeps_its_host_path() {
+    let Some(sandbox) = sandbox() else { return };
+    let _guard = serialize();
+    let tmp = tempdir().expect("temp dir");
+    let project = sandbox.home.join("projects/demo");
+    fs::create_dir_all(&project).expect("create project directory");
+
+    let out = sandbox.run(
+        &project,
+        tmp.path(),
+        &[
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s' "$PWD"; echo data > marker.txt"#,
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), path_str(&project));
+    assert_eq!(
+        fs::read_to_string(project.join("marker.txt")).expect("read workspace file"),
+        "data\n"
+    );
+}
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn sandbox_home_is_removed_after_the_run() {

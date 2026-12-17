@@ -22,7 +22,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const CONTAINER_HOME: &str = "/home/nixdev";
 pub const DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket";
 const WORKSPACE: &str = "/workspace";
 /// Stable sandbox path for the base profile, like NixOS's
@@ -53,10 +52,15 @@ pub struct Layout {
     pub sandbox_base: PathBuf,
     /// Target of `sandboxBase/shell`; the default command inside the sandbox.
     pub shell: PathBuf,
-    /// Throwaway host directory mounted as the sandbox home.
+    /// Host home path, also the sandbox `$HOME` mount destination.
+    pub home: PathBuf,
+    /// Throwaway host directory mounted at `home`.
     pub sandbox_home: PathBuf,
     /// Current working directory, mounted read-write.
     pub workspace: PathBuf,
+    /// Sandbox path for `workspace`: the same host path when it is below
+    /// `home`, otherwise `/workspace`.
+    pub workspace_target: PathBuf,
 }
 
 /// Two arguments that belong together, such as `--tmpfs /tmp`.
@@ -148,6 +152,16 @@ fn root_dirs() -> Vec<String> {
     args
 }
 
+/// Choose where the working directory is mounted. A directory strictly below
+/// the host home keeps its host path; the home directory itself is not used as
+/// a target because that would replace the disposable home with the real one.
+pub fn workspace_target(workspace: &Path, home: &Path) -> PathBuf {
+    match workspace.strip_prefix(home) {
+        Ok(relative) if !relative.as_os_str().is_empty() => workspace.to_path_buf(),
+        _ => PathBuf::from(WORKSPACE),
+    }
+}
+
 pub fn run_argv(
     config: &Config,
     layout: &Layout,
@@ -173,15 +187,29 @@ pub fn run_argv(
     argv.extend(option("--proc", "/proc"));
     argv.extend(option("--dev", "/dev"));
     argv.extend(root_dirs());
-    argv.extend(option("--chdir", WORKSPACE));
+    let mut known_dirs: HashSet<String> = ["/tmp".to_string()]
+        .into_iter()
+        .chain(MOUNT_DIRS.iter().map(|path| (*path).to_string()))
+        .chain([
+            layout.home.display().to_string(),
+            layout.workspace_target.display().to_string(),
+        ])
+        .collect();
+    let home = layout.home.display().to_string();
+    argv.extend(nesting_dirs(&home, &mut known_dirs));
+    argv.extend(option("--chdir", layout.workspace_target.display()));
 
-    argv.extend(bind("--bind", layout.workspace.display(), WORKSPACE));
     argv.extend(bind("--ro-bind", "/nix/store", "/nix/store"));
     argv.extend(bind("--ro-bind", DAEMON_SOCKET, DAEMON_SOCKET));
     argv.extend(bind(
         "--bind",
         layout.sandbox_home.display(),
-        CONTAINER_HOME,
+        layout.home.display(),
+    ));
+    argv.extend(bind(
+        "--bind",
+        layout.workspace.display(),
+        layout.workspace_target.display(),
     ));
     // The whole profile is visible, not just its `bin`: the activation script
     // symlinks `etc` entries into the sandbox `/etc` at run time.
@@ -199,12 +227,6 @@ pub fn run_argv(
         "/etc/resolv.conf",
         "/etc/resolv.conf",
     ));
-    // Nested destinations need their parents before the bind is applied, so the
-    // directories are tracked and emitted in mount order.
-    let mut known_dirs: HashSet<String> = ["/tmp".to_string()]
-        .into_iter()
-        .chain(MOUNT_DIRS.iter().map(|path| (*path).to_string()))
-        .collect();
     for mount in &config.mounts {
         argv.extend(nesting_dirs(mount.container(), &mut known_dirs));
         argv.extend(mount_args(mount));
@@ -221,6 +243,7 @@ pub fn run_argv(
     argv.extend(environment("NWRAP_UID", ids.uid));
     argv.extend(environment("NWRAP_GID", ids.gid));
     argv.extend(environment("NWRAP_USER", &ids.name));
+    argv.extend(environment("HOME", layout.home.display()));
     argv.extend(environment("PATH", PROFILE_BIN));
 
     if interactive {
@@ -287,11 +310,19 @@ pub fn prepare_mount_destinations(config: &Config, layout: &Layout) -> Result<()
     // base, so they shadow outer host mappings for all subsequent destinations.
     let mut bases = vec![
         (
-            CONTAINER_HOME.to_string(),
+            layout.home.display().to_string(),
             Some(layout.sandbox_home.clone()),
         ),
-        (WORKSPACE.to_string(), Some(layout.workspace.clone())),
+        (
+            layout.workspace_target.display().to_string(),
+            Some(layout.workspace.clone()),
+        ),
     ];
+    if let Ok(relative) = layout.workspace_target.strip_prefix(&layout.home)
+        && !relative.as_os_str().is_empty()
+    {
+        create_mount_destination(&layout.sandbox_home.join(relative), true)?;
+    }
     for mount in &config.mounts {
         let container = Path::new(mount.container());
         if let Some((base, host_base)) = bases
@@ -378,8 +409,10 @@ mod tests {
         Layout {
             sandbox_base: PathBuf::from("/nix/store/base-profile"),
             shell: PathBuf::from("/nix/store/bash/bin/bash"),
+            home: PathBuf::from("/home/nixdev"),
             sandbox_home: PathBuf::from("/tmp/home.abc"),
             workspace: PathBuf::from("/work/project"),
+            workspace_target: PathBuf::from("/workspace"),
         }
     }
 
@@ -499,9 +532,6 @@ mod tests {
             [
                 "--chdir",
                 "/workspace",
-                "--bind",
-                "/work/project",
-                "/workspace",
                 "--ro-bind",
                 "/nix/store",
                 "/nix/store",
@@ -511,6 +541,9 @@ mod tests {
                 "--bind",
                 "/tmp/home.abc",
                 "/home/nixdev",
+                "--bind",
+                "/work/project",
+                "/workspace",
                 "--ro-bind",
                 "/nix/store/base-profile",
                 "/run/nwrap/profile",
@@ -526,10 +559,6 @@ mod tests {
                 "--ro-bind-try",
                 "/etc/resolv.conf",
                 "/etc/resolv.conf",
-                "--perms",
-                "1777",
-                "--dir",
-                "/home/nixdev",
                 "--bind",
                 "/home/u/.pi",
                 "/home/nixdev/.pi",
@@ -554,6 +583,9 @@ mod tests {
                 "NWRAP_USER",
                 "",
                 "--setenv",
+                "HOME",
+                "/home/nixdev",
+                "--setenv",
                 "PATH",
                 "/run/nwrap/profile/bin",
                 "--",
@@ -561,6 +593,30 @@ mod tests {
                 "nix",
                 "develop",
             ]
+        );
+    }
+
+    #[test]
+    fn workspace_under_home_keeps_its_host_path() {
+        assert_eq!(
+            workspace_target(Path::new("/home/u/project"), Path::new("/home/u")),
+            PathBuf::from("/home/u/project")
+        );
+    }
+
+    #[test]
+    fn workspace_home_itself_and_outside_paths_use_the_default() {
+        assert_eq!(
+            workspace_target(Path::new("/home/u"), Path::new("/home/u")),
+            PathBuf::from("/workspace")
+        );
+        assert_eq!(
+            workspace_target(Path::new("/srv/project"), Path::new("/home/u")),
+            PathBuf::from("/workspace")
+        );
+        assert_eq!(
+            workspace_target(Path::new("/home/user/project"), Path::new("/home/u")),
+            PathBuf::from("/workspace")
         );
     }
 

@@ -94,7 +94,7 @@ builds the base profile, installs `nwrap`, and writes
               git direnv ripgrep fd jq curl tree neovim pi-coding-agent
             ];
             mounts = [
-              "${config.home.homeDirectory}/.pi:/home/nixdev/.pi"
+              "${config.home.homeDirectory}/.pi:${config.home.homeDirectory}/.pi"
               "/srv/cache:/cache:ro"
             ];
             env = {
@@ -125,12 +125,14 @@ at any profile path you keep alive yourself.
 ## Runtime
 
 - The current directory is mounted read-write at `/workspace` and used as the
-  working directory.
+  working directory. If it is strictly below the host `$HOME`, it is mounted at
+  the same path and that path is used as the working directory instead.
 - `/nix/store` and `/nix/var/nix/daemon-socket` are mounted read-only. The base
   profile provides `nix` on `PATH`, with `NIX_REMOTE=daemon`; the launcher checks
   that the daemon socket is reachable.
-- A fresh host temporary directory is mounted as `/home/nixdev`. The disposable
-  home is deleted after every run.
+- The sandbox uses the host `$HOME` path for its `$HOME` and passwd entry, with
+  the invoking user's name, uid, and gid. A fresh host temporary directory is
+  mounted at that path and deleted after every run.
 - `unshare` enters a user namespace in which the launcher is root: uid 0 maps
   to the first subordinate ID from `/etc/subuid`, and the invoking user is
   mapped back to its own uid. This needs the privileged `newuidmap` and
@@ -166,10 +168,10 @@ switches to the invoking user and `exec`s the payload.
 | `/proc` | procfs | — | launcher |
 | `/dev` | devtmpfs, includes `/dev/shm` | — | launcher |
 | `/tmp` | directory in the root tmpfs, mode 1777 | rw | launcher |
-| `/workspace` | current host directory | rw | launcher |
+| `/workspace` or the host path when below `$HOME` | current host directory | rw | launcher |
 | `/nix/store` | host store | ro | launcher |
 | `/nix/var/nix/daemon-socket` | host daemon socket | ro | launcher |
-| `/home/nixdev` | fresh host temporary directory | rw | launcher |
+| host `$HOME` path | fresh host temporary directory | rw | launcher |
 | `/run/nwrap/profile` | base profile | ro | launcher |
 | `/bin`, `/usr/bin` | empty directories | — | launcher |
 | `/etc` | tmpfs, filled by activation | rw | launcher |
@@ -208,7 +210,7 @@ nwrap -- pi --version
 nwrap -- nix develop --command sh -c 'echo in devShell'
 
 # Per-run mounts and environment values
-nwrap --mount "$HOME/.pi:/home/nixdev/.pi" --mount '/tmp/cache:/cache:ro' \
+nwrap --mount "$HOME/.pi:$HOME/.pi" --mount '/tmp/cache:/cache:ro' \
   --env EDITOR=vim -- env
 ```
 
@@ -227,7 +229,7 @@ a shell feature, so write `"$HOME/..."` or let the shell expand an unquoted
 `~`. A missing host path is created by the launcher before the run. Missing
 parent directories of a destination are created as the invoking user inside the
 mount that backs them, so nested destinations such as
-`/home/nixdev/.cache/tool` are usable. An anonymous
+`/home/<user>/.cache/tool` are usable. An anonymous
 volume (`CONTAINER`, optionally `:rw`) is an empty writable directory; `:ro` is
 rejected because it would be an empty read-only directory with no purpose.
 Activation packages are also merged into the profile, so their `bin/` and `etc/`
@@ -244,7 +246,7 @@ applied after the config file: mounts append and environment values override.
 # All three keys are optional except base.
 base = "/nix/store/…-nwrap-sandbox-base"
 mounts = [
-  "/home/<user>/.pi:/home/nixdev/.pi",
+  "/home/<user>/.pi:/home/<user>/.pi",
   "/srv/cache:/cache:ro",
 ]
 
@@ -270,7 +272,7 @@ config comes from Home Manager, a manual `config.toml`, or `--config`.
 
 The sandbox has no NSS configuration of its own. Activation writes
 `/etc/passwd` and `/etc/group` describing root and the invoking user (same uid
-and gid as on the host, home `/home/nixdev`), so `id`, `getent`, and tools that
+and gid as on the host, home set to the host `$HOME`), so `id`, `getent`, and tools that
 look up the current user work. There is no `/etc/gitconfig`: set
 `user.email`/`user.name` in the repository config or in the disposable home.
 
