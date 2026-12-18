@@ -17,8 +17,8 @@ use crate::error::{Error, Result};
     long_about = None
 )]
 pub struct Options {
-    /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:rw] for an anonymous
-    /// volume; repeatable
+    /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:ro|rw] to mount that
+    /// host path at the same path inside the sandbox; repeatable
     #[arg(long = "mount", value_name = "SPEC")]
     pub mounts: Vec<String>,
 

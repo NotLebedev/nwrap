@@ -135,7 +135,7 @@ mod tests {
     }
 
     fn mount(host: &str, container: &str, mode: Mode) -> Mount {
-        Mount::Bind {
+        Mount {
             host: host.to_string(),
             container: container.to_string(),
             mode,
@@ -348,9 +348,7 @@ ONLY_CONFIG = "1"
 
         let loaded = load(&options, &ctx).expect("load config");
 
-        let Mount::Bind { host, .. } = &loaded.mounts[0] else {
-            panic!("expected a bind mount");
-        };
+        let Mount { host, .. } = &loaded.mounts[0];
         let expected = ctx.cwd().join("data");
         assert_eq!(host, &expected.to_string_lossy().into_owned());
     }

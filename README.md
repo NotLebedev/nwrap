@@ -177,8 +177,7 @@ switches to the invoking user and `exec`s the payload.
 | `/etc` | tmpfs, filled by activation | rw | launcher |
 | `/bin/sh`, `/usr/bin/env` | links to `/run/nwrap/profile/bin/{sh,env}` | — | launcher |
 | `/etc/hosts`, `/etc/resolv.conf` | host files, when they exist | ro | launcher |
-| anonymous volume | empty directory, mode 1777 | rw | config, `--mount` |
-| user mounts | host directory (rw/ro), or an empty directory (rw) | rw/ro | config, `--mount` |
+| user mounts | host file or directory (rw/ro) | rw/ro | config, `--mount` |
 
 Unlike an FHS system, the sandbox does not spread packages over `/bin` and
 `/usr/bin`. The base profile's tools live at `/run/nwrap/profile/bin`, the
@@ -210,28 +209,27 @@ nwrap -- pi --version
 nwrap -- nix develop --command sh -c 'echo in devShell'
 
 # Per-run mounts and environment values
-nwrap --mount "$HOME/.pi:$HOME/.pi" --mount '/tmp/cache:/cache:ro' \
+nwrap --mount "$HOME/.pi" --mount '/tmp/cache:/cache:ro' \
   --env EDITOR=vim -- env
 ```
 
 | Option | Meaning |
 |---|---|
-| `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:rw]` for an anonymous volume |
+| `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:ro\|rw]` to mount the same host path at the same location |
 | `--env <KEY=VALUE>` | Extra environment value, repeatable; names must be valid shell identifiers, and names reserved by the base profile are rejected |
 | `--config <PATH>` | Use this TOML file instead of `$XDG_CONFIG_HOME/nwrap/config.toml` |
 | `-- <COMMAND>...` | Command to run in the sandbox (default: the base shell) |
 
 On the command line, a mount host may be relative; it is resolved against the
 working directory. In config files hosts must be absolute. Container paths are
-always absolute, a container path may not contain `:`, and an anonymous volume
-needs an absolute container path. `~` is never expanded by the launcher: it is
-a shell feature, so write `"$HOME/..."` or let the shell expand an unquoted
-`~`. A missing host path is created by the launcher before the run. Missing
-parent directories of a destination are created as the invoking user inside the
-mount that backs them, so nested destinations such as
-`/home/<user>/.cache/tool` are usable. An anonymous
-volume (`CONTAINER`, optionally `:rw`) is an empty writable directory; `:ro` is
-rejected because it would be an empty read-only directory with no purpose.
+always absolute and may not contain `:`. A single-path spec (`CONTAINER[:ro|rw]`)
+mounts the host path at the same location, so `--mount /tmp/cache` is equivalent
+to `--mount /tmp/cache:/tmp/cache` and `--mount /tmp/cache:ro` mounts it
+read-only. `~` is never expanded by the launcher: it is a shell feature, so write
+`"$HOME/..."` or let the shell expand an unquoted `~`. A missing host path is
+created by the launcher before the run. Missing parent directories of a
+destination are created as the invoking user inside the mount that backs them, so
+nested destinations such as `/home/<user>/.cache/tool` are usable.
 Activation packages are also merged into the profile, so their `bin/` and `etc/`
 entries become part of the sandbox.
 

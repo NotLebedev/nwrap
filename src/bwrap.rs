@@ -98,27 +98,11 @@ fn environment(key: &str, value: impl fmt::Display) -> [String; 3] {
 }
 
 fn mount_args(mount: &Mount) -> Vec<String> {
-    match mount {
-        Mount::Bind {
-            host,
-            container,
-            mode: Mode::ReadWrite,
-        } => bind("--bind", host, container).to_vec(),
-        Mount::Bind {
-            host,
-            container,
-            mode: Mode::ReadOnly,
-        } => bind("--ro-bind", host, container).to_vec(),
-        // A real tmpfs stays empty and writable even when its parent is a host
-        // bind. `--perms` also applies to the root of the mounted tmpfs.
-        Mount::Anonymous { container } => [
-            "--perms".to_string(),
-            "1777".to_string(),
-            "--tmpfs".to_string(),
-            container.clone(),
-        ]
-        .to_vec(),
-    }
+    let flag = match mount.mode {
+        Mode::ReadWrite => "--bind",
+        Mode::ReadOnly => "--ro-bind",
+    };
+    bind(flag, &mount.host, &mount.container).to_vec()
 }
 
 /// `--dir` arguments for the ancestors of a user mount, added once each.
@@ -284,10 +268,7 @@ fn user_namespace_args(ids: &Identity) -> Vec<String> {
 /// launcher has to create it before the run.
 pub fn ensure_mount_sources(config: &Config) -> Result<()> {
     for mount in &config.mounts {
-        let Mount::Bind { host, .. } = mount else {
-            continue;
-        };
-        let path = Path::new(host);
+        let path = Path::new(&mount.host);
         if path.exists() {
             continue;
         }
@@ -306,16 +287,16 @@ pub fn ensure_mount_sources(config: &Config) -> Result<()> {
 /// otherwise create them as sandbox root, fail beneath read-only binds, and
 /// leave host files and directories owned by the subordinate ID.
 pub fn prepare_mount_destinations(config: &Config, layout: &Layout) -> Result<()> {
-    // Container prefix -> host directory. Anonymous tmpfs mounts have no host
-    // base, so they shadow outer host mappings for all subsequent destinations.
+    // Container prefix -> host directory backing it. A later outer mount hides
+    // both its predecessors and any nested mounts.
     let mut bases = vec![
         (
             layout.home.display().to_string(),
-            Some(layout.sandbox_home.clone()),
+            layout.sandbox_home.clone(),
         ),
         (
             layout.workspace_target.display().to_string(),
-            Some(layout.workspace.clone()),
+            layout.workspace.clone(),
         ),
     ];
     if let Ok(relative) = layout.workspace_target.strip_prefix(&layout.home)
@@ -329,23 +310,14 @@ pub fn prepare_mount_destinations(config: &Config, layout: &Layout) -> Result<()
             .iter()
             .filter(|(base, _)| container.starts_with(base))
             .max_by_key(|(base, _)| base.len())
-            && let Some(host_base) = host_base
         {
             let relative = container.strip_prefix(base).unwrap_or(Path::new(""));
             let host = host_base.join(relative);
-            let directory = match mount {
-                Mount::Bind { host: source, .. } => Path::new(source).is_dir(),
-                Mount::Anonymous { .. } => true,
-            };
-            create_mount_destination(&host, directory)?;
+            create_mount_destination(&host, Path::new(&mount.host).is_dir())?;
         }
-        let host_base = match mount {
-            Mount::Bind { host, .. } => Some(PathBuf::from(host)),
-            Mount::Anonymous { .. } => None,
-        };
         // A later outer mount hides both its predecessors and any nested mounts.
         bases.retain(|(base, _)| !Path::new(base).starts_with(container));
-        bases.push((mount.container().to_string(), host_base));
+        bases.push((mount.container().to_string(), PathBuf::from(&mount.host)));
     }
     Ok(())
 }
@@ -420,18 +392,20 @@ mod tests {
         Config {
             base: PathBuf::from("/nix/store/base-profile"),
             mounts: vec![
-                Mount::Bind {
+                Mount {
                     host: "/home/u/.pi".to_string(),
                     container: "/home/nixdev/.pi".to_string(),
                     mode: Mode::ReadWrite,
                 },
-                Mount::Bind {
+                Mount {
                     host: "/host/scratch".to_string(),
                     container: "/scratch".to_string(),
                     mode: Mode::ReadOnly,
                 },
-                Mount::Anonymous {
+                Mount {
+                    host: "/cache".to_string(),
                     container: "/cache".to_string(),
+                    mode: Mode::ReadWrite,
                 },
             ],
             env: [("EDITOR".to_string(), "hx".to_string())]
@@ -565,9 +539,8 @@ mod tests {
                 "--ro-bind",
                 "/host/scratch",
                 "/scratch",
-                "--perms",
-                "1777",
-                "--tmpfs",
+                "--bind",
+                "/cache",
                 "/cache",
                 "--clearenv",
                 "--setenv",
@@ -661,7 +634,7 @@ mod tests {
         let root = tempfile::tempdir().expect("temp dir");
         let source = root.path().join("nested/source");
         let config = Config {
-            mounts: vec![Mount::Bind {
+            mounts: vec![Mount {
                 host: source.to_string_lossy().into_owned(),
                 container: "/data".to_string(),
                 mode: Mode::ReadOnly,

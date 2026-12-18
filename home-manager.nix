@@ -48,7 +48,7 @@ in
     mounts = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Bind mount specs in HOST:CONTAINER[:ro|rw] form.";
+      description = "Bind mount specs in HOST:CONTAINER[:ro|rw] form; CONTAINER[:ro|rw] mounts the same host path.";
     };
 
     env = lib.mkOption {

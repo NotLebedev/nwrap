@@ -1,5 +1,5 @@
-//! Mount specifications: `HOST:CONTAINER[:ro|rw]`, or `CONTAINER[:rw]` for an
-//! anonymous volume.
+//! Mount specifications: `HOST:CONTAINER[:ro|rw]`, or `CONTAINER[:ro|rw]` as
+//! shorthand for mounting the host path at the same path in the sandbox.
 //!
 //! Container paths are always absolute and may not contain colons. Host paths
 //! are taken from config files, where they must be absolute, or from the
@@ -8,8 +8,6 @@
 //! must have expanded it before the launcher sees the argument.
 //!
 //! The last field is only treated as a mode when it is exactly `ro` or `rw`.
-//! An anonymous volume is an empty writable directory, so `CONTAINER:ro` is
-//! rejected: there is no meaningful read-only empty directory.
 
 use std::path::{Component, Path};
 
@@ -20,25 +18,20 @@ pub enum Mode {
     ReadWrite,
     ReadOnly,
 }
-/// A parsed mount.
+/// A parsed bind mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mount {
-    /// `HOST:CONTAINER[:ro|rw]`; `host` keeps the resolved absolute path.
-    Bind {
-        host: String,
-        container: String,
-        mode: Mode,
-    },
-    /// `CONTAINER[:rw]`: an empty writable directory created in the sandbox.
-    Anonymous { container: String },
+pub struct Mount {
+    /// Host path; already resolved to an absolute path.
+    pub host: String,
+    /// Destination inside the sandbox.
+    pub container: String,
+    pub mode: Mode,
 }
 
 impl Mount {
     /// Where the mount appears inside the sandbox.
     pub fn container(&self) -> &str {
-        match self {
-            Self::Bind { container, .. } | Self::Anonymous { container } => container,
-        }
+        &self.container
     }
 }
 
@@ -110,12 +103,11 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
     match body {
         [container] => {
             let container = parse_container_path(container, spec)?;
-            if mode == Mode::ReadOnly {
-                return Err(Error::new(format!(
-                    "anonymous volume in mount spec ({spec}) cannot be read-only; give a host path"
-                )));
-            }
-            Ok(Mount::Anonymous { container })
+            Ok(Mount {
+                host: container.clone(),
+                container,
+                mode,
+            })
         }
         [host, container] => {
             if host.is_empty() {
@@ -125,7 +117,7 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
             }
             let host = resolve_host(host, spec, relative_base)?;
             let container = parse_container_path(container, spec)?;
-            Ok(Mount::Bind {
+            Ok(Mount {
                 host,
                 container,
                 mode,
@@ -152,7 +144,7 @@ mod tests {
     }
 
     fn bind(host: &str, container: &str, mode: Mode) -> Mount {
-        Mount::Bind {
+        Mount {
             host: host.to_string(),
             container: container.to_string(),
             mode,
@@ -189,23 +181,18 @@ mod tests {
     }
 
     #[test]
-    fn absolute_anonymous_volume() {
+    fn single_path_mounts_the_host_path_at_the_same_location() {
         assert_eq!(
             parsed("/tmpvol"),
-            Mount::Anonymous {
-                container: "/tmpvol".to_string(),
-            }
+            bind("/tmpvol", "/tmpvol", Mode::ReadWrite)
         );
     }
 
     #[test]
-    fn read_only_anonymous_volumes_are_rejected() {
-        let error = parse_spec("/tmpvol:ro", None);
-        assert!(
-            error
-                .as_ref()
-                .is_err_and(|error| error.to_string().contains("cannot be read-only")),
-            "unexpected result: {error:?}"
+    fn single_paths_support_read_only() {
+        assert_eq!(
+            parsed("/tmpvol:ro"),
+            bind("/tmpvol", "/tmpvol", Mode::ReadOnly)
         );
     }
 
@@ -246,14 +233,10 @@ mod tests {
 
     #[test]
     fn relative_hosts_are_resolved_against_the_base() {
-        let Mount::Bind { host, .. } = parsed_from("data:/data", "/work") else {
-            panic!("expected a bind mount")
-        };
+        let Mount { host, .. } = parsed_from("data:/data", "/work");
         assert_eq!(host, "/work/data");
 
-        let Mount::Bind { host, .. } = parsed_from("./data:/data", "/work") else {
-            panic!("expected a bind mount")
-        };
+        let Mount { host, .. } = parsed_from("./data:/data", "/work");
         assert_eq!(host, "/work/./data");
     }
 

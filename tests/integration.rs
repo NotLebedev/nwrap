@@ -159,14 +159,12 @@ fn existing_root_mount_does_not_break_activation() {
     let _guard = serialize();
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
-    for mount in ["/root", "/root/cache"] {
-        let out = sandbox.run(
-            workspace.path(),
-            tmp.path(),
-            &["--mount", mount, "--", "true"],
-        );
-        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    }
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &["--mount", "/root", "--", "true"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
 
 #[test]
@@ -334,92 +332,66 @@ fn mount_flag_can_mount_read_only() {
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn anonymous_mount_is_an_empty_writable_directory() {
+fn single_path_mount_uses_the_same_host_path() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
+    let host = tempdir().expect("host directory");
+    fs::write(host.path().join("input.txt"), "from the host").expect("write the input file");
+    let mount = path_str(host.path());
 
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
         &[
             "--mount",
-            "/scratch",
+            mount,
             "--",
             "sh",
             "-c",
-            r#"test -z "$(ls -A /scratch)" && touch /scratch/file"#,
+            r#"cat "$1/input.txt"; echo created > "$1/output.txt""#,
+            "sh",
+            mount,
         ],
     );
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "from the host");
+    let written = fs::read_to_string(host.path().join("output.txt")).expect("read the output file");
+    assert_eq!(written, "created\n");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn anonymous_mounts_reject_read_only() {
+fn single_path_mount_can_be_read_only() {
     let Some(sandbox) = sandbox() else { return };
     let _guard = serialize();
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
-
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--mount", "/scratch:ro", "--", "true"],
-    );
-
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("cannot be read-only"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn anonymous_tmpfs_hides_the_host_directory() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
-    let outer = tempdir().expect("outer source");
-    fs::create_dir(outer.path().join("scratch")).expect("create host scratch");
-    fs::write(outer.path().join("scratch/secret"), "host").expect("write host secret");
-    let outer_mount = format!("{}:/outer:ro", outer.path().display());
-    let shadowed = tempdir().expect("shadowed source");
-    let shadowed_mount = format!("{}:/outer/scratch/old", shadowed.path().display());
-    let file_dir = tempdir().expect("file source directory");
-    let file = file_dir.path().join("config");
-    fs::write(&file, "before").expect("write file source");
-    let file_mount = format!("{}:/outer/scratch/old/config", file.display());
+    let host = tempdir().expect("host directory");
+    fs::write(host.path().join("input.txt"), "from the host").expect("write the input file");
+    let host_path = path_str(host.path());
+    let mount = format!("{host_path}:ro");
 
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
         &[
             "--mount",
-            &outer_mount,
-            "--mount",
-            &shadowed_mount,
-            "--mount",
-            "/outer/scratch",
-            "--mount",
-            &file_mount,
+            &mount,
             "--",
             "sh",
             "-c",
-            r#"test ! -e /outer/scratch/secret && test "$(stat -c %a /outer/scratch)" = 1777 && touch /outer/scratch/new && printf after > /outer/scratch/old/config"#,
+            r#"cat "$1/input.txt" && ! echo denied > "$1/denied""#,
+            "sh",
+            host_path,
         ],
     );
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(!outer.path().join("scratch/new").exists());
-    assert!(!outer.path().join("scratch/old/config").exists());
-    assert!(!shadowed.path().join("config").exists());
-    assert_eq!(fs::read_to_string(file).expect("read file source"), "after");
+    assert_eq!(stdout(&out), "from the host");
+    assert!(!host.path().join("denied").exists());
 }
 
 #[test]
