@@ -5,7 +5,6 @@
 mod bwrap;
 mod cli;
 mod config;
-mod envs;
 mod mount;
 mod signal;
 mod userns;
@@ -68,9 +67,6 @@ fn run() -> Result<ExitCode> {
         .get_config_file("config.toml")
         .context("could not find configuration directory")?;
     let config = config::load(&options, &cwd, &default_config)?;
-
-    let reserved = envs::reserved_from_profile(&config.base)?;
-    envs::validate_reserved(&config.env, &reserved)?;
 
     ensure_nix_daemon()?;
 

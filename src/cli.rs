@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::Parser as _;
 
-#[derive(Debug, clap::Parser)]
+#[derive(Debug, Default, clap::Parser)]
 #[command(
     name = "nwrap",
     version,
@@ -19,8 +19,13 @@ pub struct Options {
     pub mounts: Vec<String>,
 
     /// Environment variable KEY=VALUE to set inside the sandbox; repeatable
-    #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
-    pub env: Vec<String>,
+    #[arg(
+        short = 'e',
+        long = "env",
+        value_name = "KEY=VALUE",
+        value_parser = crate::config::parse_env_assignment
+    )]
+    pub env: Vec<(String, String)>,
 
     /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.toml`
     #[arg(long, value_name = "PATH")]
