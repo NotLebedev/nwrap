@@ -13,7 +13,7 @@ use signal_hook::SigId;
 use signal_hook::consts::SIGINT;
 use signal_hook::flag;
 
-use crate::error::{Error, Result};
+use anyhow::{Context, Result};
 
 pub struct IgnoreSigint {
     id: SigId,
@@ -22,9 +22,8 @@ pub struct IgnoreSigint {
 impl IgnoreSigint {
     pub fn install() -> Result<Self> {
         // The flag is never read: installing a handler is the whole point.
-        let id = flag::register(SIGINT, Arc::new(AtomicBool::new(false))).map_err(|error| {
-            Error::from_io("cannot ignore SIGINT while the sandbox runs", &error)
-        })?;
+        let id = flag::register(SIGINT, Arc::new(AtomicBool::new(false)))
+            .context("cannot ignore SIGINT while the sandbox runs")?;
         Ok(Self { id })
     }
 }

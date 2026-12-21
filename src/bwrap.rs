@@ -13,14 +13,14 @@
 //! capabilities at all.
 
 use crate::config::Config;
-use crate::error::{Error, Result, status_code};
 use crate::mount::{Mode, Mount};
 use crate::userns::Identity;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode, ExitStatus};
 
 pub const DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket";
 const WORKSPACE: &str = "/workspace";
@@ -273,12 +273,8 @@ pub fn ensure_mount_sources(config: &Config) -> Result<()> {
             continue;
         }
         eprintln!("creating missing mount source {}", path.display());
-        fs::create_dir_all(path).map_err(|error| {
-            Error::from_io(
-                &format!("cannot create mount source {}", path.display()),
-                &error,
-            )
-        })?;
+        fs::create_dir_all(path)
+            .with_context(|| format!("cannot create mount source {}", path.display()))?;
     }
     Ok(())
 }
@@ -339,30 +335,32 @@ fn create_mount_destination(host: &Path, directory: bool) -> Result<()> {
                     .map(|_| ())
             })
     };
-    result.map_err(|error| {
-        Error::from_io(
-            &format!("cannot create mount destination {}", host.display()),
-            &error,
-        )
-    })
+    result.with_context(|| format!("cannot create mount destination {}", host.display()))
 }
 
 /// Run `bwrap` inside the prepared user namespace.
-pub fn run(layout: &Layout, ids: &Identity, argv: &[String]) -> Result<()> {
-    let mut command = Command::new(layout.sandbox_base.join("bin/unshare"));
-    command.args(user_namespace_args(ids));
-    command.arg(layout.sandbox_base.join("bin/bwrap"));
-    command.args(argv);
-
-    let status = command
+pub fn run(layout: &Layout, ids: &Identity, argv: &[String]) -> Result<ExitCode> {
+    let status = Command::new(layout.sandbox_base.join("bin/unshare"))
+        .args(user_namespace_args(ids))
+        .arg(layout.sandbox_base.join("bin/bwrap"))
+        .args(argv)
         .status()
-        .map_err(|error| Error::from_io("cannot run the sandbox", &error))?;
-    if status.success() {
-        Ok(())
-    } else {
-        // Nothing to add: `unshare` or `bwrap` already reported the failure.
-        Err(Error::silent(status_code(status)))
+        .context("cannot run the sandbox")?;
+    Ok(ExitCode::from(status_code(status)))
+}
+
+/// Status a child process implies for us: its exit code, or `128 + signal`
+/// when it was killed (the shell convention the README documents).
+fn status_code(status: ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt;
+
+    if let Some(code) = status.code() {
+        return u8::try_from(code).unwrap_or(1);
     }
+    status
+        .signal()
+        .and_then(|signal| u8::try_from(signal).ok())
+        .map_or(1, |signal| 128_u8.saturating_add(signal))
 }
 
 #[cfg(test)]
@@ -645,5 +643,18 @@ mod tests {
         ensure_mount_sources(&config).expect("create the source");
 
         assert!(source.is_dir());
+    }
+
+    #[test]
+    fn exit_codes_pass_through() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status_code(ExitStatus::from_raw(3 << 8)), 3);
+    }
+
+    #[test]
+    fn signals_become_128_plus_the_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status_code(ExitStatus::from_raw(9)), 137);
+        assert_eq!(status_code(ExitStatus::from_raw(2)), 130);
     }
 }

@@ -1,13 +1,9 @@
 //! Command-line surface.
-//!
-//! Parsing lives here so that `main` only has to deal with "success or exit
-//! code". `clap` reports usage errors itself; we only pick the exit status:
-//! help and version succeed, usage errors fail with 1 (the README documents
-//! that 2 is reserved for a missing nix daemon).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser as _;
-
-use crate::error::{Error, Result};
 
 #[derive(Debug, clap::Parser)]
 #[command(
@@ -28,18 +24,20 @@ pub struct Options {
 
     /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.toml`
     #[arg(long, value_name = "PATH")]
-    pub config: Option<String>,
+    pub config: Option<PathBuf>,
 
     /// Command to run inside the sandbox; everything after `--`
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<String>,
 }
 
-/// Parse process arguments, turning `clap` failures into an [`Error`].
-pub fn parse() -> Result<Options> {
+/// Parse process arguments. On `--help`, `--version`, or usage errors, prints
+/// clap's message and returns the exit code to terminate with (0 for help and
+/// version, 1 for usage errors — 2 is reserved for a missing nix daemon).
+pub fn parse() -> Result<Options, ExitCode> {
     Options::try_parse().map_err(|error| {
         let code = u8::from(error.use_stderr());
         let _ = error.print();
-        Error::silent(code)
+        ExitCode::from(code)
     })
 }

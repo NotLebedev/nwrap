@@ -11,7 +11,7 @@
 
 use std::path::{Component, Path};
 
-use crate::error::{Error, Result};
+use anyhow::{Result, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -37,9 +37,7 @@ impl Mount {
 
 fn resolve_host(host: &str, spec: &str, relative_base: Option<&Path>) -> Result<String> {
     if host.starts_with('~') {
-        return Err(Error::new(format!(
-            "paths with `~` are not allowed in specs: ({spec})"
-        )));
+        bail!("paths with `~` are not allowed in specs: ({spec})");
     }
 
     let path = Path::new(host);
@@ -49,30 +47,22 @@ fn resolve_host(host: &str, spec: &str, relative_base: Option<&Path>) -> Result<
 
     match relative_base {
         Some(base) => Ok(base.join(path).to_string_lossy().into_owned()),
-        None => Err(Error::new(format!(
-            "non-absolute host path in mount spec ({spec})"
-        ))),
+        None => bail!("non-absolute host path in mount spec ({spec})"),
     }
 }
 
 fn parse_container_path(container: &str, spec: &str) -> Result<String> {
     if container.is_empty() {
-        return Err(Error::new(format!(
-            "empty container path in mount spec ({spec})"
-        )));
+        bail!("empty container path in mount spec ({spec})");
     }
     if !container.starts_with('/') {
-        return Err(Error::new(format!(
-            "non-absolute container path in mount spec ({spec})"
-        )));
+        bail!("non-absolute container path in mount spec ({spec})");
     }
     if Path::new(container)
         .components()
         .any(|component| component == Component::ParentDir)
     {
-        return Err(Error::new(format!(
-            "container path in mount spec ({spec}) may not contain `..`"
-        )));
+        bail!("container path in mount spec ({spec}) may not contain `..`");
     }
     Ok(container.to_string())
 }
@@ -80,15 +70,13 @@ fn parse_container_path(container: &str, spec: &str) -> Result<String> {
 pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
     let spec = spec.trim();
     if spec.is_empty() {
-        return Err(Error::new("empty mount spec"));
+        bail!("empty mount spec");
     }
     let parts: Vec<&str> = spec.split(':').collect();
     let (body, mode) = match parts.split_last() {
         Some((last, rest)) if matches!(*last, "ro" | "rw") => {
             if rest.is_empty() {
-                return Err(Error::new(format!(
-                    "mount spec ({spec}) has a mode but no path"
-                )));
+                bail!("mount spec ({spec}) has a mode but no path");
             }
             let mode = if *last == "ro" {
                 Mode::ReadOnly
@@ -111,9 +99,7 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
         }
         [host, container] => {
             if host.is_empty() {
-                return Err(Error::new(format!(
-                    "empty host path in mount spec ({spec})"
-                )));
+                bail!("empty host path in mount spec ({spec})");
             }
             let host = resolve_host(host, spec, relative_base)?;
             let container = parse_container_path(container, spec)?;
@@ -123,9 +109,9 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
                 mode,
             })
         }
-        _ => Err(Error::new(format!(
+        _ => bail!(
             "mount spec ({spec}) has too many ':' separators; container paths may not contain ':'"
-        ))),
+        ),
     }
 }
 

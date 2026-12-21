@@ -10,16 +10,16 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::error::{Error, Result};
+use anyhow::{Context, Result, bail};
 
 /// Parse `KEY=VALUE` from `--env`. Everything after the first `=` is the value,
 /// so values may contain `=` themselves.
 pub fn parse_assignment(spec: &str) -> Result<(String, String)> {
     let Some((key, value)) = spec.split_once('=') else {
-        return Err(Error::new(format!("--env expects KEY=VALUE, got ({spec})")));
+        bail!("--env expects KEY=VALUE, got ({spec})");
     };
     if key.is_empty() {
-        return Err(Error::new(format!("--env expects KEY=VALUE, got ({spec})")));
+        bail!("--env expects KEY=VALUE, got ({spec})");
     }
     validate(key)?;
     Ok((key.to_string(), value.to_string()))
@@ -37,9 +37,7 @@ pub fn validate(key: &str) -> Result<()> {
     ) && chars
         .all(|character| character.is_ascii_alphanumeric() || character == '_');
     if !well_formed {
-        return Err(Error::new(format!(
-            "`{key}` is not a valid environment variable name"
-        )));
+        bail!("`{key}` is not a valid environment variable name");
     }
     Ok(())
 }
@@ -55,10 +53,7 @@ pub fn reserved_from_profile(base: &Path) -> Result<BTreeSet<String>> {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(error) => {
-            return Err(Error::from_io(
-                &format!("cannot read {}", path.display()),
-                &error,
-            ));
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
         }
     };
     Ok(text
@@ -76,9 +71,7 @@ pub fn validate_reserved(
 ) -> Result<()> {
     for key in env.keys() {
         if reserved.contains(key) {
-            return Err(Error::new(format!(
-                "`{key}` is set by the sandbox base and cannot be overridden"
-            )));
+            bail!("`{key}` is set by the sandbox base and cannot be overridden");
         }
     }
     Ok(())

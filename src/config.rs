@@ -9,13 +9,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::error::{Error, Result};
+use crate::cli::Options;
+use crate::envs;
 use crate::mount::{self, Mount};
-use crate::paths::PathContext;
-use crate::{cli, envs};
-
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ParsedConfig {
@@ -48,7 +47,7 @@ impl Config {
         Ok(())
     }
 
-    fn merge_options(&mut self, options: &cli::Options, cwd: &Path) -> Result<()> {
+    fn merge_options(&mut self, options: &Options, cwd: &Path) -> Result<()> {
         for spec in &options.mounts {
             self.mounts.push(mount::parse_spec(spec, Some(cwd))?);
         }
@@ -64,36 +63,33 @@ impl Config {
 }
 
 fn parse_str(text: &str, path: &Path) -> Result<ParsedConfig> {
-    toml::from_str(text)
-        .map_err(|error| Error::new(format!("config file ({}): {error}", path.display())))
+    toml::from_str(text).with_context(|| format!("config file ({})", path.display()))
 }
 
 fn read(path: &Path) -> Result<ParsedConfig> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| Error::from_io(&format!("cannot read {}", path.display()), &error))?;
+    let text =
+        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     parse_str(&text, path)
 }
 
-fn config_path(ctx: &PathContext, options: &cli::Options) -> Result<PathBuf> {
+fn config_path(default_config: &Path, options: &Options) -> Result<PathBuf> {
     match &options.config {
         Some(custom_config) => {
-            let raw_path = PathBuf::from(custom_config);
-            std::path::absolute(raw_path)
-                .map_err(|error| Error::from_io("failed to resolve custom config path", &error))
+            std::path::absolute(custom_config).context("failed to resolve custom config path")
         }
-        None => Ok(ctx.config().to_path_buf()),
+        None => Ok(default_config.to_path_buf()),
     }
 }
 
-pub fn load(options: &cli::Options, ctx: &PathContext) -> Result<Config> {
-    let path = config_path(ctx, options)?;
+pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Config> {
+    let path = config_path(default_config, options)?;
     let parsed = read(&path)?;
 
     if !parsed.base.is_absolute() {
-        return Err(Error::new(format!(
+        bail!(
             "config file ({}): base must be an absolute path",
             path.display()
-        )));
+        );
     }
 
     let mut config = Config {
@@ -108,7 +104,7 @@ pub fn load(options: &cli::Options, ctx: &PathContext) -> Result<Config> {
         config.add_env((key, value))?;
     }
 
-    config.merge_options(options, ctx.cwd())?;
+    config.merge_options(options, cwd)?;
 
     Ok(config)
 }
@@ -120,13 +116,20 @@ mod tests {
     use super::*;
     use crate::mount::Mode;
 
-    fn options() -> cli::Options {
-        cli::Options {
+    fn options() -> Options {
+        Options {
             mounts: Vec::new(),
             env: Vec::new(),
             config: None,
             command: Vec::new(),
         }
+    }
+
+    fn test_paths(root: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        (
+            root.path().join("project"),
+            root.path().join(".config/nwrap/config.toml"),
+        )
     }
 
     fn write(path: &Path, text: &str) {
@@ -152,7 +155,7 @@ mod tests {
         assert!(
             error
                 .as_ref()
-                .is_some_and(|error| error.to_string().contains("unknown field")),
+                .is_some_and(|error| format!("{error:#}").contains("unknown field")),
             "unexpected result: {error:?}"
         );
     }
@@ -184,7 +187,7 @@ PORT = "8080"
         assert!(
             error
                 .as_ref()
-                .is_some_and(|error| error.to_string().contains("missing field `base`")),
+                .is_some_and(|error| format!("{error:#}").contains("missing field `base`")),
             "unexpected result: {error:?}"
         );
     }
@@ -192,15 +195,15 @@ PORT = "8080"
     #[test]
     fn base_must_be_absolute() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
-        write(ctx.config(), "base = \"relative/profile\"\n");
+        let (cwd, cfg) = test_paths(&root);
+        write(&cfg, "base = \"relative/profile\"\n");
 
-        let error = load(&options(), &ctx);
+        let error = load(&options(), &cwd, &cfg);
 
         assert!(
             error
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("base must be an absolute path")),
+                .is_err_and(|error| format!("{error:#}").contains("base must be an absolute path")),
             "unexpected result: {error:?}"
         );
     }
@@ -208,9 +211,9 @@ PORT = "8080"
     #[test]
     fn config_file_sets_base_mounts_and_env() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
+        let (cwd, cfg) = test_paths(&root);
         write(
-            ctx.config(),
+            &cfg,
             r#"base = "/nix/store/base-profile"
 mounts = ["/u:/u:ro"]
 [env]
@@ -218,7 +221,7 @@ U = "u"
 "#,
         );
 
-        let loaded = load(&options(), &ctx).expect("load config");
+        let loaded = load(&options(), &cwd, &cfg).expect("load config");
 
         assert_eq!(loaded.base, PathBuf::from("/nix/store/base-profile"));
         assert_eq!(loaded.mounts, vec![mount("/u", "/u", Mode::ReadOnly)]);
@@ -228,11 +231,12 @@ U = "u"
     #[test]
     fn missing_user_config_is_an_error() {
         let root = tempfile::tempdir().expect("temp dir");
-        let error = load(&options(), &PathContext::test_new(&root));
+        let (cwd, cfg) = test_paths(&root);
+        let error = load(&options(), &cwd, &cfg);
         assert!(
             error
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("cannot read")),
+                .is_err_and(|error| format!("{error:#}").contains("cannot read")),
             "unexpected result: {error:?}"
         );
     }
@@ -240,9 +244,9 @@ U = "u"
     #[test]
     fn explicit_config_path_is_used() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
+        let (cwd, cfg) = test_paths(&root);
         write(
-            ctx.config(),
+            &cfg,
             r#"base = "/nix/store/user-base"
 [env]
 A = "user"
@@ -259,9 +263,9 @@ A = "custom"
         );
 
         let mut options = options();
-        options.config = Some(custom.to_string_lossy().into_owned());
+        options.config = Some(custom);
 
-        let loaded = load(&options, &ctx).expect("load config");
+        let loaded = load(&options, &cwd, &cfg).expect("load config");
 
         assert_eq!(loaded.base, PathBuf::from("/nix/store/custom-base"));
         assert_eq!(loaded.mounts, vec![mount("/o", "/o", Mode::ReadWrite)]);
@@ -271,15 +275,16 @@ A = "custom"
     #[test]
     fn unreadable_explicit_config_is_an_error() {
         let root = tempfile::tempdir().expect("temp dir");
+        let (cwd, cfg) = test_paths(&root);
         let mut options = options();
-        options.config = Some("/definitely/missing.toml".to_string());
+        options.config = Some(PathBuf::from("/definitely/missing.toml"));
 
-        let error = load(&options, &PathContext::test_new(&root));
+        let error = load(&options, &cwd, &cfg);
 
         assert!(
             error
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("cannot read")),
+                .is_err_and(|error| format!("{error:#}").contains("cannot read")),
             "unexpected result: {error:?}"
         );
     }
@@ -287,9 +292,9 @@ A = "custom"
     #[test]
     fn command_line_options_come_last() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
+        let (cwd, cfg) = test_paths(&root);
         write(
-            ctx.config(),
+            &cfg,
             r#"base = "/nix/store/base-profile"
 mounts = ["/cfg:/cfg:ro"]
 [env]
@@ -303,7 +308,7 @@ ONLY_CONFIG = "1"
         options.env = vec!["BOTH=cli".to_string(), "ONLY_CLI=1".to_string()];
         options.command = vec!["sh".to_string(), "-c".to_string()];
 
-        let loaded = load(&options, &ctx).expect("load config");
+        let loaded = load(&options, &cwd, &cfg).expect("load config");
 
         assert_eq!(
             loaded.mounts,
@@ -321,18 +326,18 @@ ONLY_CONFIG = "1"
     #[test]
     fn relative_mounts_are_rejected_in_config_files() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
+        let (cwd, cfg) = test_paths(&root);
         write(
-            ctx.config(),
+            &cfg,
             "base = \"/nix/store/base-profile\"\nmounts = [\"data:/data\"]\n",
         );
 
-        let error = load(&options(), &ctx);
+        let error = load(&options(), &cwd, &cfg);
 
         assert!(
             error
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains("non-absolute host path")),
+                .is_err_and(|error| format!("{error:#}").contains("non-absolute host path")),
             "unexpected result: {error:?}"
         );
     }
@@ -340,34 +345,34 @@ ONLY_CONFIG = "1"
     #[test]
     fn relative_hosts_on_the_command_line_are_expanded() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
-        write(ctx.config(), "base = \"/nix/store/base-profile\"\n");
+        let (cwd, cfg) = test_paths(&root);
+        write(&cfg, "base = \"/nix/store/base-profile\"\n");
 
         let mut options = options();
         options.mounts = vec!["data:/data".to_string()];
 
-        let loaded = load(&options, &ctx).expect("load config");
+        let loaded = load(&options, &cwd, &cfg).expect("load config");
 
         let Mount { host, .. } = &loaded.mounts[0];
-        let expected = ctx.cwd().join("data");
+        let expected = cwd.join("data");
         assert_eq!(host, &expected.to_string_lossy().into_owned());
     }
 
     #[test]
     fn tilde_hosts_are_rejected() {
         let root = tempfile::tempdir().expect("temp dir");
-        let ctx = PathContext::test_new(&root);
-        write(ctx.config(), "base = \"/nix/store/base-profile\"\n");
+        let (cwd, cfg) = test_paths(&root);
+        write(&cfg, "base = \"/nix/store/base-profile\"\n");
 
         let mut options = options();
         options.mounts = vec!["~/.pi:/home/nixdev/.pi".to_string()];
 
-        let error = load(&options, &ctx);
+        let error = load(&options, &cwd, &cfg);
 
         assert!(
             error
                 .as_ref()
-                .is_err_and(|error| error.to_string().contains('~')),
+                .is_err_and(|error| format!("{error:#}").contains('~')),
             "unexpected result: {error:?}"
         );
     }

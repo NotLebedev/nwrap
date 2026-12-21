@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::{env, fs};
 
-use crate::error::{Error, Result};
+use anyhow::{Context, Result, bail};
 
 /// The invoking user. The same numeric UID and GID are valid inside the
 /// sandbox, so files on bind mounts keep their owner.
@@ -22,14 +22,12 @@ pub struct Identity {
 /// IDs. The name is only cosmetic; numeric fallback also supports hosts whose
 /// users come from NSS rather than the local passwd file.
 pub fn current() -> Result<Identity> {
-    let status = fs::read_to_string("/proc/self/status")
-        .map_err(|error| Error::from_io("cannot read /proc/self/status", &error))?;
+    let status =
+        fs::read_to_string("/proc/self/status").context("cannot read /proc/self/status")?;
     let uid = id_field(&status, "Uid:")?;
     let gid = id_field(&status, "Gid:")?;
     if uid == 0 {
-        return Err(Error::new(
-            "nwrap must run as the unprivileged user that owns the workspace, not as root",
-        ));
+        bail!("nwrap must run as the unprivileged user that owns the workspace, not as root");
     }
     let name = fs::read_to_string("/etc/passwd")
         .ok()
@@ -44,10 +42,10 @@ pub fn current() -> Result<Identity> {
 pub fn ensure_helpers() -> Result<()> {
     for helper in ["newuidmap", "newgidmap"] {
         if find_on_path(helper).is_none() {
-            return Err(Error::new(format!(
+            bail!(
                 "{helper} is not on PATH; nwrap needs the privileged helper \
                  (security.wrappers.{helper} on NixOS)"
-            )));
+            );
         }
     }
     Ok(())
@@ -58,10 +56,10 @@ fn id_field(status: &str, key: &str) -> Result<u32> {
         .lines()
         .find_map(|line| line.strip_prefix(key))
         .and_then(|value| value.split_whitespace().next())
-        .ok_or_else(|| Error::new(format!("{key} is missing from /proc/self/status")))?;
+        .with_context(|| format!("{key} is missing from /proc/self/status"))?;
     value
         .parse()
-        .map_err(|_| Error::new(format!("cannot parse {key} in /proc/self/status")))
+        .with_context(|| format!("cannot parse {key} in /proc/self/status"))
 }
 
 fn passwd_name(passwd: &str, uid: u32) -> Option<String> {
