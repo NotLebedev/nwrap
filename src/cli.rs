@@ -19,11 +19,11 @@ use crate::error::{Error, Result};
 pub struct Options {
     /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:ro|rw] to mount that
     /// host path at the same path inside the sandbox; repeatable
-    #[arg(long = "mount", value_name = "SPEC")]
+    #[arg(short = 'm', long = "mount", value_name = "SPEC")]
     pub mounts: Vec<String>,
 
     /// Environment variable KEY=VALUE to set inside the sandbox; repeatable
-    #[arg(long = "env", value_name = "KEY=VALUE")]
+    #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
     pub env: Vec<String>,
 
     /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.toml`

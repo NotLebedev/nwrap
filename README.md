@@ -215,8 +215,8 @@ nwrap --mount "$HOME/.pi" --mount '/tmp/cache:/cache:ro' \
 
 | Option | Meaning |
 |---|---|
-| `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:ro\|rw]` to mount the same host path at the same location |
-| `--env <KEY=VALUE>` | Extra environment value, repeatable; names must be valid shell identifiers, and names reserved by the base profile are rejected |
+| `-m`, `--mount <SPEC>` | Extra bind mount, repeatable: `HOST:CONTAINER[:ro\|rw]`, or `CONTAINER[:ro\|rw]` to mount the same host path at the same location |
+| `-e`, `--env <KEY=VALUE>` | Extra environment value, repeatable; names must be valid shell identifiers, and names reserved by the base profile are rejected |
 | `--config <PATH>` | Use this TOML file instead of `$XDG_CONFIG_HOME/nwrap/config.toml` |
 | `-- <COMMAND>...` | Command to run in the sandbox (default: the base shell) |
 
