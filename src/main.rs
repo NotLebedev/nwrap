@@ -76,7 +76,7 @@ fn run() -> Result<ExitCode> {
     userns::ensure_helpers()?;
 
     let sandbox_base = config.base.clone();
-    let shell = resolve_shell(&sandbox_base)?;
+    ensure_base_profile(&sandbox_base)?;
     let host_home = host_home()?;
     let workspace_target = bwrap::workspace_target(&cwd, &host_home);
     let sandbox_home = tempfile::Builder::new()
@@ -87,14 +87,13 @@ fn run() -> Result<ExitCode> {
 
     let layout = Layout {
         sandbox_base,
-        shell,
         home: host_home,
         sandbox_home: sandbox_home.path().to_path_buf(),
         workspace: cwd,
         workspace_target,
     };
 
-    let term = std::env::var("TERM").ok();
+    let term = std::env::var_os("TERM");
     mount::prepare(
         &config.mounts,
         &layout.home,
@@ -149,8 +148,8 @@ fn ensure_nix_daemon() -> Result<()> {
     Ok(())
 }
 
-/// The base profile's `shell` is the default command inside the sandbox.
-fn resolve_shell(sandbox_base: &Path) -> Result<PathBuf> {
+/// Check that the configured base profile exists and provides `shell`.
+fn ensure_base_profile(sandbox_base: &Path) -> Result<()> {
     if !sandbox_base.is_dir() {
         bail!(
             "base profile is not a directory: {}",
@@ -158,8 +157,9 @@ fn resolve_shell(sandbox_base: &Path) -> Result<PathBuf> {
         );
     }
     let shell = sandbox_base.join("shell");
-    fs::canonicalize(&shell)
-        .with_context(|| format!("base profile has no usable shell ({})", shell.display()))
+    fs::metadata(&shell)
+        .with_context(|| format!("base profile has no usable shell ({})", shell.display()))?;
+    Ok(())
 }
 
 /// The host home path becomes the sandbox HOME and the mount point for the
