@@ -112,15 +112,9 @@ let
     fi
 
     unset NWRAP_UID NWRAP_GID NWRAP_USER
+    ${builtins.concatStringsSep "\n    " (exports fixedEnv)}
     exec "$profile"/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups \
-      --bounding-set=-all --no-new-privs -- "$profile"/enter "$@"
-  '';
-
-  # Executes the payload as the invoking user with the configured environment.
-  enter = pkgs.writeShellScript "nwrap-enter" ''
-    set -euo pipefail
-    ${builtins.concatStringsSep "\n" (exports fixedEnv)}
-    exec "$@"
+      --bounding-set=-all --no-new-privs -- "$@"
   '';
 
   self = pkgs.buildEnv {
@@ -146,7 +140,6 @@ let
       ${activationChecks}
       install -m755 ${activate} "$out/activate"
       install -m755 ${entry} "$out/entry"
-      install -m755 ${enter} "$out/enter"
       ln -sf ${shellExe} "$out/shell"
       printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
     '';

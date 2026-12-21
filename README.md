@@ -35,9 +35,9 @@ base = "/nix/store/…-nwrap-sandbox-base"
   certificates live in `etc/ssl/certs`);
 - `reserved-env` — optional list of environment variable names that the
   launcher must not let users override, one per line;
-- executable `entry` — the sandbox entrypoint, started as sandbox root;
-- executable `enter` — exports the fixed environment and `exec`s the payload as
-  the invoking user;
+- executable `entry` — the sandbox entrypoint, started as sandbox root, runs
+  activation, exports the fixed environment, and drops privileges to `exec` the
+  payload;
 - executable `shell` — the selected interactive shell, used if no command is
   given;
 
@@ -226,10 +226,12 @@ always absolute and may not contain `:`. A single-path spec (`CONTAINER[:ro|rw]`
 mounts the host path at the same location, so `--mount /tmp/cache` is equivalent
 to `--mount /tmp/cache:/tmp/cache` and `--mount /tmp/cache:ro` mounts it
 read-only. `~` is never expanded by the launcher: it is a shell feature, so write
-`"$HOME/..."` or let the shell expand an unquoted `~`. A missing host path is
-created by the launcher before the run. Missing parent directories of a
-destination are created as the invoking user inside the mount that backs them, so
-nested destinations such as `/home/<user>/.cache/tool` are usable.
+`"$HOME/..."` or let the shell expand an unquoted `~`. Every mount source must
+already exist on the host; `nwrap` never creates files or directories outside
+its disposable home. Missing mount-point destinations inside the disposable home
+are created as the invoking user (so nested destinations such as
+`/home/<user>/.cache/tool` work); nesting inside a real host mount requires the
+target path to already exist with the same type (directory or file).
 Activation packages are also merged into the profile, so their `bin/` and `etc/`
 entries become part of the sandbox.
 
@@ -294,8 +296,8 @@ just test              # unit tests + the fast launcher tests
 just test-integration  # the end-to-end sandbox tests
 ```
 
-Unit tests cover mount/config/env parsing, config resolution, the bwrap argv,
-and the daemon check. `tests/integration.rs` adds a fast process-level test
+Unit tests cover mount/config/env parsing, mount destination checks, config
+resolution, and the bwrap argv. `tests/integration.rs` adds a fast process-level test
 (strict config) plus end-to-end tests: daemon access, the
 base profile's tools and shell, user-owned files, argument and exit-status
 fidelity, `--mount` (read-write and read-only), `--env`, config discovery and

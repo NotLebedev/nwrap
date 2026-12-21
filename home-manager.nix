@@ -8,20 +8,13 @@ let
     inherit (cfg) packages interactiveShell;
   };
 
-  tomlString = builtins.toJSON;
-  mounts =
-    if cfg.mounts == [ ] then
-      "[]"
-    else
-      "[ ${lib.concatMapStringsSep ", " (mount: tomlString mount) cfg.mounts} ]";
-  env = lib.optionalString (cfg.env != { }) (
-    "\n[env]\n"
-    + lib.concatStringsSep "\n" (
-      lib.mapAttrsToList (name: value: "${tomlString name} = ${tomlString value}") cfg.env
-    )
-    + "\n"
-  );
-  configText = "base = ${tomlString "${base}"}\nmounts = ${mounts}\n${env}";
+  toml = pkgs.formats.toml { };
+  configData = {
+    base = "${base}";
+    inherit (cfg) mounts;
+  } // lib.optionalAttrs (cfg.env != { }) {
+    inherit (cfg) env;
+  };
 in
 {
   options.programs.nwrap = {
@@ -60,6 +53,6 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
-    xdg.configFile."nwrap/config.toml".source = pkgs.writeText "nwrap-config.toml" configText;
+    xdg.configFile."nwrap/config.toml".source = toml.generate "nwrap-config.toml" configData;
   };
 }
