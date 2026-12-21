@@ -148,8 +148,8 @@ mod tests {
 
     fn mount(host: &str, container: &str, mode: Mode) -> Mount {
         Mount {
-            host: host.to_string(),
-            container: container.to_string(),
+            host: PathBuf::from(host),
+            container: PathBuf::from(container),
             mode,
         }
     }

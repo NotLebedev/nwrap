@@ -159,10 +159,12 @@ fn existing_root_mount_does_not_break_activation() {
     let _guard = serialize();
     let tmp = tempdir().expect("temp dir");
     let workspace = tempdir().expect("workspace");
+    let root_host = tempdir().expect("host directory for /root");
+    let mount = format!("{}:/root", root_host.path().display());
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
-        &["--mount", "/root", "--", "true"],
+        &["--mount", &mount, "--", "true"],
     );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }
@@ -270,8 +272,8 @@ fn mount_flag_adds_a_read_write_mount() {
     assert_eq!(written, "created\n");
 }
 
-/// Nested destinations are reachable even though bubblewrap creates their
-/// ancestors itself.
+/// Nested destinations inside the disposable home are created automatically,
+/// whereas mounting a non-existent host source fails instead of creating it.
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn nested_mount_destinations_are_usable() {
@@ -282,25 +284,30 @@ fn nested_mount_destinations_are_usable() {
     let workspace = tempdir().expect("workspace");
     let home = path_str(&sandbox.home);
     let deep = format!("{home}/nested/deep");
-    let anon = format!("{home}/nested/anon");
     let mount = format!("{}:{deep}", host.path().display());
-    let probe =
-        format!("echo mounted > {deep}/file; echo volume > {anon}/file; test -s {anon}/file");
+    let probe = format!("echo mounted > {deep}/file");
 
     let out = sandbox.run(
         workspace.path(),
         tmp.path(),
-        &[
-            "--mount", &mount, "--mount", &anon, "--", "sh", "-c", &probe,
-        ],
+        &["--mount", &mount, "--", "sh", "-c", &probe],
     );
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let written = fs::read_to_string(host.path().join("file")).expect("read the mounted file");
-    assert_eq!(
-        written,
-        "mounted
-"
+    assert_eq!(written, "mounted\n");
+
+    let missing = format!("{home}/nested/missing");
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &["--mount", &missing, "--", "true"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("mount source is not accessible"),
+        "{}",
+        stderr(&out)
     );
 }
 
@@ -406,6 +413,12 @@ fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
     let file_dir = tempdir().expect("file source directory");
     let file = file_dir.path().join("config");
     fs::write(&file, "before").expect("write file source");
+
+    // Pre-existing target stubs inside the outer mount allow shadowing without
+    // nwrap mutating the host directory.
+    fs::create_dir(outer.path().join("inner")).expect("pre-create outer/inner");
+    fs::write(outer.path().join("config"), "placeholder").expect("pre-create outer/config");
+
     let outer_mount = format!("{}:/outer:ro", outer.path().display());
     let inner_mount = format!("{}:/outer/inner", inner.path().display());
     let file_mount = format!("{}:/outer/config", file.display());
@@ -430,12 +443,29 @@ fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(inner.path().join("new").exists());
     assert_eq!(fs::read_to_string(file).expect("read file source"), "after");
-    let owner = fs::metadata(workspace.path()).expect("workspace metadata");
-    for destination in [outer.path().join("inner"), outer.path().join("config")] {
-        let metadata = fs::metadata(&destination).expect("mount destination metadata");
-        assert_eq!(metadata.uid(), owner.uid());
-        assert_eq!(metadata.gid(), owner.gid());
-    }
+
+    // A nested mount whose target does NOT already exist inside the host mount
+    // is rejected instead of mutating the outer host directory.
+    let missing_mount = format!("{}:/outer/not-there", inner.path().display());
+    let out = sandbox.run(
+        workspace.path(),
+        tmp.path(),
+        &[
+            "--mount",
+            &outer_mount,
+            "--mount",
+            &missing_mount,
+            "--",
+            "true",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("does not exist inside mounted host path"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!outer.path().join("not-there").exists());
 }
 
 #[test]

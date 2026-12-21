@@ -95,8 +95,13 @@ fn run() -> Result<ExitCode> {
     };
 
     let term = std::env::var("TERM").ok();
-    bwrap::ensure_mount_sources(&config)?;
-    bwrap::prepare_mount_destinations(&config, &layout)?;
+    mount::prepare(
+        &config.mounts,
+        &layout.home,
+        &layout.sandbox_home,
+        &layout.workspace,
+        &layout.workspace_target,
+    )?;
     let argv = bwrap::run_argv(&config, &layout, &identity, interactive, term.as_deref());
     // The guard is dropped before `sandbox_home` is cleaned up, so a second
     // Ctrl-C during cleanup behaves normally again.

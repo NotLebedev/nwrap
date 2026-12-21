@@ -18,7 +18,6 @@ use crate::userns::Identity;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
@@ -102,7 +101,7 @@ fn mount_args(mount: &Mount) -> Vec<String> {
         Mode::ReadWrite => "--bind",
         Mode::ReadOnly => "--ro-bind",
     };
-    bind(flag, &mount.host, &mount.container).to_vec()
+    bind(flag, mount.host.display(), mount.container.display()).to_vec()
 }
 
 /// `--dir` arguments for the ancestors of a user mount, added once each.
@@ -212,7 +211,10 @@ pub fn run_argv(
         "/etc/resolv.conf",
     ));
     for mount in &config.mounts {
-        argv.extend(nesting_dirs(mount.container(), &mut known_dirs));
+        argv.extend(nesting_dirs(
+            &mount.container.display().to_string(),
+            &mut known_dirs,
+        ));
         argv.extend(mount_args(mount));
     }
 
@@ -262,80 +264,6 @@ fn user_namespace_args(ids: &Identity) -> Vec<String> {
         "--".to_string(),
     ]
     .to_vec()
-}
-
-/// Create missing bind sources. Bubblewrap fails on a missing source, so the
-/// launcher has to create it before the run.
-pub fn ensure_mount_sources(config: &Config) -> Result<()> {
-    for mount in &config.mounts {
-        let path = Path::new(&mount.host);
-        if path.exists() {
-            continue;
-        }
-        eprintln!("creating missing mount source {}", path.display());
-        fs::create_dir_all(path)
-            .with_context(|| format!("cannot create mount source {}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// Create host-backed mount destinations as the invoking user. Bubblewrap would
-/// otherwise create them as sandbox root, fail beneath read-only binds, and
-/// leave host files and directories owned by the subordinate ID.
-pub fn prepare_mount_destinations(config: &Config, layout: &Layout) -> Result<()> {
-    // Container prefix -> host directory backing it. A later outer mount hides
-    // both its predecessors and any nested mounts.
-    let mut bases = vec![
-        (
-            layout.home.display().to_string(),
-            layout.sandbox_home.clone(),
-        ),
-        (
-            layout.workspace_target.display().to_string(),
-            layout.workspace.clone(),
-        ),
-    ];
-    if let Ok(relative) = layout.workspace_target.strip_prefix(&layout.home)
-        && !relative.as_os_str().is_empty()
-    {
-        create_mount_destination(&layout.sandbox_home.join(relative), true)?;
-    }
-    for mount in &config.mounts {
-        let container = Path::new(mount.container());
-        if let Some((base, host_base)) = bases
-            .iter()
-            .filter(|(base, _)| container.starts_with(base))
-            .max_by_key(|(base, _)| base.len())
-        {
-            let relative = container.strip_prefix(base).unwrap_or(Path::new(""));
-            let host = host_base.join(relative);
-            create_mount_destination(&host, Path::new(&mount.host).is_dir())?;
-        }
-        // A later outer mount hides both its predecessors and any nested mounts.
-        bases.retain(|(base, _)| !Path::new(base).starts_with(container));
-        bases.push((mount.container().to_string(), PathBuf::from(&mount.host)));
-    }
-    Ok(())
-}
-
-fn create_mount_destination(host: &Path, directory: bool) -> Result<()> {
-    let result = if directory {
-        fs::create_dir_all(host)
-    } else if host.exists() {
-        Ok(())
-    } else {
-        host.parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(host)
-                    .map(|_| ())
-            })
-    };
-    result.with_context(|| format!("cannot create mount destination {}", host.display()))
 }
 
 /// Run `bwrap` inside the prepared user namespace.
@@ -391,18 +319,18 @@ mod tests {
             base: PathBuf::from("/nix/store/base-profile"),
             mounts: vec![
                 Mount {
-                    host: "/home/u/.pi".to_string(),
-                    container: "/home/nixdev/.pi".to_string(),
+                    host: PathBuf::from("/home/u/.pi"),
+                    container: PathBuf::from("/home/nixdev/.pi"),
                     mode: Mode::ReadWrite,
                 },
                 Mount {
-                    host: "/host/scratch".to_string(),
-                    container: "/scratch".to_string(),
+                    host: PathBuf::from("/host/scratch"),
+                    container: PathBuf::from("/scratch"),
                     mode: Mode::ReadOnly,
                 },
                 Mount {
-                    host: "/cache".to_string(),
-                    container: "/cache".to_string(),
+                    host: PathBuf::from("/cache"),
+                    container: PathBuf::from("/cache"),
                     mode: Mode::ReadWrite,
                 },
             ],
@@ -625,24 +553,6 @@ mod tests {
     fn non_interactive_runs_do_not_forward_the_terminal_type() {
         let argv = run_argv(&plan(&[]), &layout(), &IDS, false, Some("xterm-256color"));
         assert!(!argv.iter().any(|arg| arg == "TERM"));
-    }
-
-    #[test]
-    fn missing_mount_sources_are_created() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let source = root.path().join("nested/source");
-        let config = Config {
-            mounts: vec![Mount {
-                host: source.to_string_lossy().into_owned(),
-                container: "/data".to_string(),
-                mode: Mode::ReadOnly,
-            }],
-            ..Config::default()
-        };
-
-        ensure_mount_sources(&config).expect("create the source");
-
-        assert!(source.is_dir());
     }
 
     #[test]
