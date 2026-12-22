@@ -5,9 +5,7 @@
 //! them with `just test-integration`. When a prerequisite is missing they print
 //! a SKIP line and pass, so a host without the sandbox can still run the suite.
 //!
-//! Every test sets up a directory, runs the launcher the way a user would, and
-//! checks what the sandbox saw. Fixtures live in `tests/fixtures`; see
-//! `tests/fixtures/README.md` for what each one is.
+//! Fixtures live in `tests/fixtures`; see `tests/fixtures/README.md`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -46,7 +44,7 @@ fn unknown_config_keys_are_rejected() {
         .output()
         .expect("run nwrap");
 
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_exit(&out, 1);
     assert!(
         stderr(&out).contains("unknown field `image`"),
         "{}",
@@ -55,36 +53,30 @@ fn unknown_config_keys_are_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// The base profile configured in config.toml
+// Base profile and activation
 // ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn nix_daemon_is_reachable_from_inside() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--", "nix", "store", "info"],
-    );
+    let out = run.nwrap(&["--", "nix", "store", "info"]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let stderr = stderr(&out);
-    assert!(stderr.contains("Store URL: daemon"), "{stderr}");
-    assert!(stderr.contains("Trusted: 0"), "{stderr}");
+    assert_exit(&out, 0);
+    let err = stderr(&out);
+    assert!(err.contains("Store URL: daemon"), "{err}");
+    assert!(err.contains("Trusted: 0"), "{err}");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn base_profile_supplies_tools_and_environment() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let probe = concat!(
         "set -e; ",
         "command -v hello; ",
@@ -102,9 +94,9 @@ fn base_profile_supplies_tools_and_environment() {
         "test -w /tmp"
     );
 
-    let out = sandbox.run(workspace.path(), tmp.path(), &["--", "sh", "-c", probe]);
+    let out = run.sh(probe);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert!(
         stdout(&out).contains("/run/nwrap/profile/bin/hello"),
         "{}",
@@ -115,10 +107,9 @@ fn base_profile_supplies_tools_and_environment() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn activation_runs_as_root_before_the_payload() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
 
     // The fixture activation script records the identities it saw and writes to
     // the tmpfs `/etc`; the payload runs as the invoking user, has no
@@ -138,51 +129,47 @@ fn activation_runs_as_root_before_the_payload() {
     );
     // Restrictive host permissions must not leak into the generated /etc files.
     let out = Command::new("sh")
-        .current_dir(workspace.path())
-        .env("HOME", &sandbox.home)
-        .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
-        .env("XDG_CACHE_HOME", sandbox.home.join(".cache"))
-        .env("TMPDIR", tmp.path())
+        .current_dir(run.workspace.path())
+        .env("HOME", &run.sandbox.home)
+        .env("XDG_CONFIG_HOME", run.sandbox.home.join(".config"))
+        .env("XDG_CACHE_HOME", run.sandbox.home.join(".cache"))
+        .env("TMPDIR", run.tmp.path())
         .stdin(Stdio::null())
         .args(["-c", "umask 077; exec \"$1\" -- sh -c \"$2\"", "sh"])
         .arg(bin_path())
         .arg(probe)
         .output()
         .expect("run nwrap under umask 077");
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    assert_exit(&out, 0);
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn existing_root_mount_does_not_break_activation() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let root_host = tempdir().expect("host directory for /root");
     let mount = format!("{}:/root", root_host.path().display());
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--mount", &mount, "--", "true"],
-    );
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+
+    let out = run.nwrap(&["--mount", &mount, "--", "true"]);
+
+    assert_exit(&out, 0);
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn base_profile_shell_is_the_configured_interpreter() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
 
-    // The fixture config selects zsh through the base profile built from
-    // `tests/fixtures/build-sandbox`.
-    let shell = fs::canonicalize(sandbox.base.join("shell")).expect("resolve the base shell link");
+    // The fixture config selects zsh through `tests/fixtures/build-sandbox`.
+    let shell =
+        fs::canonicalize(run.sandbox.base.join("shell")).expect("resolve the base shell link");
     assert!(shell.starts_with("/nix/store"), "{}", shell.display());
-    assert_eq!(
-        shell.file_name().and_then(|name| name.to_str()),
-        Some("zsh")
-    );
+    assert_eq!(shell.file_name().and_then(|n| n.to_str()), Some("zsh"));
 }
 
 // ---------------------------------------------------------------------------
@@ -192,48 +179,38 @@ fn base_profile_shell_is_the_configured_interpreter() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn command_arguments_and_exit_code_are_preserved() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
 
-    // The user passes arguments containing a space, and the command fails.
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--",
-            "sh",
-            "-c",
-            r#"printf "%s|" "$@"; exit 42"#,
-            "sh",
-            "one",
-            "two words",
-        ],
-    );
+    let out = run.nwrap(&[
+        "--",
+        "sh",
+        "-c",
+        r#"printf "%s|" "$@"; exit 42"#,
+        "sh",
+        "one",
+        "two words",
+    ]);
 
-    assert_eq!(out.status.code(), Some(42), "{}", stderr(&out));
+    assert_exit(&out, 42);
     assert_eq!(stdout(&out), "one|two words|");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn files_written_in_the_workspace_belong_to_the_user() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--", "sh", "-c", ": > created"],
-    );
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run.sh(": > created");
+    assert_exit(&out, 0);
 
-    let created = workspace.path().join("created");
-    let owner = fs::metadata(&created).expect("created file metadata").uid();
-    let host_owner = fs::metadata(workspace.path())
+    let owner = fs::metadata(run.workspace.path().join("created"))
+        .expect("created file metadata")
+        .uid();
+    let host_owner = fs::metadata(run.workspace.path())
         .expect("workspace metadata")
         .uid();
     assert_eq!(owner, host_owner, "the file must belong to the host user");
@@ -246,16 +223,15 @@ fn files_written_in_the_workspace_belong_to_the_user() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn mount_flag_adds_a_read_write_mount() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let host = tempdir().expect("host directory");
     fs::write(host.path().join("input.txt"), "from the host").expect("write the input file");
     let mount = format!("{}:/data", host.path().display());
 
-    let out = sandbox.run(
+    let out = run.nwrap_in(
         Path::new(REPO),
-        tmp.path(),
         &[
             "--mount",
             &mount,
@@ -266,9 +242,9 @@ fn mount_flag_adds_a_read_write_mount() {
         ],
     );
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from the host");
-    let written = fs::read_to_string(host.path().join("output.txt")).expect("read the output file");
+    let written = fs::read_to_string(host.path().join("output.txt")).expect("read output file");
     assert_eq!(written, "created\n");
 }
 
@@ -277,33 +253,24 @@ fn mount_flag_adds_a_read_write_mount() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn nested_mount_destinations_are_usable() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let host = tempdir().expect("host directory");
-    let workspace = tempdir().expect("workspace");
-    let home = path_str(&sandbox.home);
+    let home = path_str(&run.sandbox.home);
     let deep = format!("{home}/nested/deep");
     let mount = format!("{}:{deep}", host.path().display());
     let probe = format!("echo mounted > {deep}/file");
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--mount", &mount, "--", "sh", "-c", &probe],
-    );
+    let out = run.nwrap(&["--mount", &mount, "--", "sh", "-c", &probe]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     let written = fs::read_to_string(host.path().join("file")).expect("read the mounted file");
     assert_eq!(written, "mounted\n");
 
     let missing = format!("{home}/nested/missing");
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--mount", &missing, "--", "true"],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let out = run.nwrap(&["--mount", &missing, "--", "true"]);
+    assert_exit(&out, 1);
     assert!(
         stderr(&out).contains("mount source is not accessible"),
         "{}",
@@ -314,89 +281,74 @@ fn nested_mount_destinations_are_usable() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn mount_flag_can_mount_read_only() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let mount = format!("{}:/mounted:ro", fixture("mount").display());
-    let workspace = tempdir().expect("workspace");
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--mount",
-            &mount,
-            "--",
-            "sh",
-            "-c",
-            "cat /mounted/hello.txt; ! echo denied > /mounted/denied",
-        ],
-    );
+    let out = run.nwrap(&[
+        "--mount",
+        &mount,
+        "--",
+        "sh",
+        "-c",
+        "cat /mounted/hello.txt; ! echo denied > /mounted/denied",
+    ]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "hello from the fixture\n");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn single_path_mount_uses_the_same_host_path() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let host = tempdir().expect("host directory");
     fs::write(host.path().join("input.txt"), "from the host").expect("write the input file");
     let mount = path_str(host.path());
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--mount",
-            mount,
-            "--",
-            "sh",
-            "-c",
-            r#"cat "$1/input.txt"; echo created > "$1/output.txt""#,
-            "sh",
-            mount,
-        ],
-    );
+    let out = run.nwrap(&[
+        "--mount",
+        mount,
+        "--",
+        "sh",
+        "-c",
+        r#"cat "$1/input.txt"; echo created > "$1/output.txt""#,
+        "sh",
+        mount,
+    ]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from the host");
-    let written = fs::read_to_string(host.path().join("output.txt")).expect("read the output file");
+    let written = fs::read_to_string(host.path().join("output.txt")).expect("read output file");
     assert_eq!(written, "created\n");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn single_path_mount_can_be_read_only() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let host = tempdir().expect("host directory");
     fs::write(host.path().join("input.txt"), "from the host").expect("write the input file");
     let host_path = path_str(host.path());
     let mount = format!("{host_path}:ro");
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--mount",
-            &mount,
-            "--",
-            "sh",
-            "-c",
-            r#"cat "$1/input.txt" && ! echo denied > "$1/denied""#,
-            "sh",
-            host_path,
-        ],
-    );
+    let out = run.nwrap(&[
+        "--mount",
+        &mount,
+        "--",
+        "sh",
+        "-c",
+        r#"cat "$1/input.txt" && ! echo denied > "$1/denied""#,
+        "sh",
+        host_path,
+    ]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from the host");
     assert!(!host.path().join("denied").exists());
 }
@@ -404,10 +356,9 @@ fn single_path_mount_can_be_read_only() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let outer = tempdir().expect("outer source");
     let inner = tempdir().expect("inner source");
     let file_dir = tempdir().expect("file source directory");
@@ -423,43 +374,35 @@ fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
     let inner_mount = format!("{}:/outer/inner", inner.path().display());
     let file_mount = format!("{}:/outer/config", file.display());
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--mount",
-            &outer_mount,
-            "--mount",
-            &inner_mount,
-            "--mount",
-            &file_mount,
-            "--",
-            "sh",
-            "-c",
-            "touch /outer/inner/new && printf after > /outer/config",
-        ],
-    );
+    let out = run.nwrap(&[
+        "--mount",
+        &outer_mount,
+        "--mount",
+        &inner_mount,
+        "--mount",
+        &file_mount,
+        "--",
+        "sh",
+        "-c",
+        "touch /outer/inner/new && printf after > /outer/config",
+    ]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert!(inner.path().join("new").exists());
     assert_eq!(fs::read_to_string(file).expect("read file source"), "after");
 
     // A nested mount whose target does NOT already exist inside the host mount
     // is rejected instead of mutating the outer host directory.
     let missing_mount = format!("{}:/outer/not-there", inner.path().display());
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--mount",
-            &outer_mount,
-            "--mount",
-            &missing_mount,
-            "--",
-            "true",
-        ],
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let out = run.nwrap(&[
+        "--mount",
+        &outer_mount,
+        "--mount",
+        &missing_mount,
+        "--",
+        "true",
+    ]);
+    assert_exit(&out, 1);
     assert!(
         stderr(&out).contains("does not exist inside mounted host path"),
         "{}",
@@ -471,25 +414,20 @@ fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn environment_flag_sets_a_variable() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--env",
-            "GREETING=hello",
-            "--",
-            "sh",
-            "-c",
-            r#"printf "%s" "$GREETING""#,
-        ],
-    );
+    let out = run.nwrap(&[
+        "--env",
+        "GREETING=hello",
+        "--",
+        "sh",
+        "-c",
+        r#"printf "%s" "$GREETING""#,
+    ]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "hello");
 }
 
@@ -500,53 +438,47 @@ fn environment_flag_sets_a_variable() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn config_flag_uses_the_given_file() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let dir = tempdir().expect("config directory");
     let config = dir.path().join("my-config.toml");
     fs::write(
         &config,
         format!(
             "base = \"{}\"\n[env]\nGREETING = \"from-config\"\n",
-            sandbox.base.display()
+            run.sandbox.base.display()
         ),
     )
     .expect("write the config");
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--config",
-            path_str(&config),
-            "--",
-            "sh",
-            "-c",
-            r#"printf "%s" "$GREETING""#,
-        ],
-    );
+    let out = run.nwrap(&[
+        "--config",
+        path_str(&config),
+        "--",
+        "sh",
+        "-c",
+        r#"printf "%s" "$GREETING""#,
+    ]);
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from-config");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn user_config_is_discovered() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let home = home_with_config(&sandbox.base);
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let home = home_with_config(&run.sandbox.base);
 
     // The fixture config sets GREETING and mounts `tests/fixtures/mount` at
     // /mounted read-only.
     let out = run_with_home(
         home.path(),
-        workspace.path(),
-        tmp.path(),
+        run.workspace.path(),
+        run.tmp.path(),
         &[
             "--",
             "sh",
@@ -555,35 +487,30 @@ fn user_config_is_discovered() {
         ],
     );
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from-user-config|hello from the fixture");
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn config_rejects_base_reserved_environment() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
     let dir = tempdir().expect("config directory");
     let config = dir.path().join("bad.toml");
     fs::write(
         &config,
         format!(
             "base = \"{}\"\n[env]\nHOME = \"/tmp\"\n",
-            sandbox.base.display()
+            run.sandbox.base.display()
         ),
     )
     .expect("write the config");
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &["--config", path_str(&config), "--", "true"],
-    );
+    let out = run.nwrap(&["--config", path_str(&config), "--", "true"]);
 
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_exit(&out, 1);
     assert!(
         stderr(&out).contains("set by the sandbox base"),
         "{}",
@@ -598,44 +525,31 @@ fn config_rejects_base_reserved_environment() {
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn sandbox_home_and_user_match_the_host() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
-    let user = Command::new("id")
-        .arg("-un")
-        .output()
-        .expect("read the host user name");
-    let user = String::from_utf8_lossy(&user.stdout).trim().to_owned();
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let user = host_username();
 
-    let out = sandbox.run(
-        workspace.path(),
-        tmp.path(),
-        &[
-            "--",
-            "sh",
-            "-c",
-            r#"printf '%s|%s|%s' "$HOME" "$(id -un)" "$(grep "^$(id -un):" /etc/passwd | cut -d: -f6)""#,
-        ],
+    let out = run.sh(
+        r#"printf '%s|%s|%s' "$HOME" "$(id -un)" "$(grep "^$(id -un):" /etc/passwd | cut -d: -f6)""#,
     );
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let home = path_str(&sandbox.home);
+    assert_exit(&out, 0);
+    let home = path_str(&run.sandbox.home);
     assert_eq!(stdout(&out), format!("{home}|{user}|{home}"));
 }
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn workspace_inside_home_keeps_its_host_path() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let project = sandbox.home.join("projects/demo");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let project = run.sandbox.home.join("projects/demo");
     fs::create_dir_all(&project).expect("create project directory");
 
-    let out = sandbox.run(
+    let out = run.nwrap_in(
         &project,
-        tmp.path(),
         &[
             "--",
             "sh",
@@ -644,41 +558,37 @@ fn workspace_inside_home_keeps_its_host_path() {
         ],
     );
 
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_exit(&out, 0);
     assert_eq!(stdout(&out), path_str(&project));
     assert_eq!(
         fs::read_to_string(project.join("marker.txt")).expect("read workspace file"),
         "data\n"
     );
 }
+
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
 fn sandbox_home_is_removed_after_the_run() {
-    let Some(sandbox) = sandbox() else { return };
-    let _guard = serialize();
-    let tmp = tempdir().expect("temp dir");
-    let workspace = tempdir().expect("workspace");
-    fs::write(tmp.path().join("keep.txt"), "user data").expect("write the keep file");
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    fs::write(run.tmp.path().join("keep.txt"), "user data").expect("write the keep file");
 
-    let out = sandbox.run(workspace.path(), tmp.path(), &["--", "true"]);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let out = run.nwrap(&["--", "true"]);
+    assert_exit(&out, 0);
 
-    let mut leftovers = Vec::new();
-    for entry in fs::read_dir(tmp.path())
+    let leftovers: Vec<_> = fs::read_dir(run.tmp.path())
         .expect("read the temp dir")
         .flatten()
-    {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with("nwrap-home.") {
-            leftovers.push(name);
-        }
-    }
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with("nwrap-home."))
+        .collect();
     assert!(
         leftovers.is_empty(),
         "disposable homes left behind: {leftovers:?}"
     );
     assert!(
-        tmp.path().join("keep.txt").exists(),
+        run.tmp.path().join("keep.txt").exists(),
         "only the disposable home may be removed"
     );
 }
@@ -712,7 +622,7 @@ impl Sandbox {
         };
         let tmp = sandbox.home.join("warm-up");
         fs::create_dir_all(&tmp).expect("create the warm-up TMPDIR");
-        let warm_up = sandbox.run(Path::new(REPO), &tmp, &["--", "true"]);
+        let warm_up = run_with_home(&sandbox.home, Path::new(REPO), &tmp, &["--", "true"]);
         assert!(
             warm_up.status.success(),
             "warm-up run failed: {}",
@@ -720,9 +630,41 @@ impl Sandbox {
         );
         sandbox
     }
+}
 
-    fn run(&self, cwd: &Path, tmp: &Path, args: &[&str]) -> Output {
-        run_with_home(&self.home, cwd, tmp, args)
+/// Per-test context: holds the serialization lock, a fresh `TMPDIR`, and a
+/// fresh workspace directory against the shared [`Sandbox`].
+struct SandboxRun {
+    sandbox: &'static Sandbox,
+    _guard: MutexGuard<'static, ()>,
+    tmp: TempDir,
+    workspace: TempDir,
+}
+
+impl SandboxRun {
+    fn start() -> Option<Self> {
+        let sandbox = sandbox()?;
+        let guard = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Self {
+            sandbox,
+            _guard: guard,
+            tmp: tempdir().expect("temp dir"),
+            workspace: tempdir().expect("workspace"),
+        })
+    }
+
+    fn nwrap(&self, args: &[&str]) -> Output {
+        self.nwrap_in(self.workspace.path(), args)
+    }
+
+    fn nwrap_in(&self, cwd: &Path, args: &[&str]) -> Output {
+        run_with_home(&self.sandbox.home, cwd, self.tmp.path(), args)
+    }
+
+    fn sh(&self, script: &str) -> Output {
+        self.nwrap(&["--", "sh", "-c", script])
     }
 }
 
@@ -753,9 +695,14 @@ fn build_fixture_base() -> PathBuf {
         .unwrap_or_else(|error| panic!("cannot resolve {}: {error}", path.display()))
 }
 
-/// Run the launcher with a HOME other than the shared sandbox one.
 fn run_with_home(home: &Path, cwd: &Path, tmp: &Path, args: &[&str]) -> Output {
-    launcher(home, cwd, tmp)
+    Command::new(bin_path())
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("TMPDIR", tmp)
+        .stdin(Stdio::null())
         .args(args)
         .output()
         .expect("run nwrap")
@@ -764,8 +711,7 @@ fn run_with_home(home: &Path, cwd: &Path, tmp: &Path, args: &[&str]) -> Output {
 fn sandbox() -> Option<&'static Sandbox> {
     SANDBOX
         .get_or_init(|| {
-            let reason = gate();
-            if let Some(reason) = reason {
+            if let Some(reason) = nix_gate().or_else(userns_gate) {
                 eprintln!("SKIP: {reason}");
                 return None;
             }
@@ -774,24 +720,16 @@ fn sandbox() -> Option<&'static Sandbox> {
         .as_ref()
 }
 
-fn gate() -> Option<String> {
-    nix_gate().or_else(userns_gate)
-}
-
 /// The root mapping needs the privileged map helpers and a subordinate range
 /// for the invoking user; without them the sandbox cannot start at all.
 fn userns_gate() -> Option<String> {
     for helper in ["newuidmap", "newgidmap"] {
-        if which(helper).is_none() {
+        if which::which(helper).is_err() {
             return Some(format!("{helper} not found on PATH"));
         }
     }
 
-    let output = Command::new("id").arg("-un").output().ok()?;
-    if !output.status.success() {
-        return Some("cannot determine the invoking user name".to_owned());
-    }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let name = host_username();
     for path in ["/etc/subuid", "/etc/subgid"] {
         let Ok(contents) = fs::read_to_string(path) else {
             return Some(format!("cannot read {path}"));
@@ -813,7 +751,7 @@ fn userns_gate() -> Option<String> {
 }
 
 fn nix_gate() -> Option<String> {
-    let Some(nix) = which("nix") else {
+    let Ok(nix) = which::which("nix") else {
         return Some("nix not found on PATH".to_owned());
     };
     let Ok(resolved) = fs::canonicalize(&nix) else {
@@ -842,25 +780,17 @@ fn nix_gate() -> Option<String> {
     None
 }
 
+fn host_username() -> String {
+    uzers::get_current_username()
+        .map(|name| name.to_string_lossy().into_owned())
+        .expect("read the host user name")
+}
+
 /// A HOME that has a user config fixture pointing at the shared base profile.
 fn home_with_config(base: &Path) -> TempDir {
     let home = tempdir().expect("user home");
     copy_text_tree(&fixture("home"), home.path(), base);
     home
-}
-
-/// A run-shaped launcher: non-TTY stdin, the given HOME, its own TMPDIR, and
-/// XDG directories kept inside that HOME so runs do not share state.
-fn launcher(home: &Path, cwd: &Path, tmp: &Path) -> Command {
-    let mut command = Command::new(bin_path());
-    command
-        .current_dir(cwd)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("TMPDIR", tmp)
-        .stdin(Stdio::null());
-    command
 }
 
 /// Copy a fixture tree, substituting the placeholders documented in
@@ -876,13 +806,17 @@ fn copy_text_tree(source: &Path, target: &Path, base: &Path) {
         if entry.file_type().expect("fixture entry type").is_dir() {
             copy_text_tree(&from, &to, base);
         } else {
-            let text = fs::read_to_string(&from).expect("read a fixture file");
-            let text = text
+            let text = fs::read_to_string(&from)
+                .expect("read a fixture file")
                 .replace("@BASE_PROFILE@", path_str(base))
                 .replace("@MOUNT_FIXTURE@", path_str(&fixture("mount")));
             fs::write(&to, text).expect("write a fixture file");
         }
     }
+}
+
+fn assert_exit(output: &Output, code: i32) {
+    assert_eq!(output.status.code(), Some(code), "{}", stderr(output));
 }
 
 fn fixture(relative: &str) -> PathBuf {
@@ -895,20 +829,6 @@ fn path_str(path: &Path) -> &str {
 
 fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nwrap"))
-}
-
-fn serialize() -> MutexGuard<'static, ()> {
-    // A panicking test poisons the lock; that must not fail the rest.
-    SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
 }
 
 fn stdout(output: &Output) -> String {
