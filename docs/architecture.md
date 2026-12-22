@@ -1,0 +1,100 @@
+# Architecture & Development
+
+This document covers the internal sandbox design, the base profile contract,
+and how to build and test `nwrap`.
+
+## Sandbox filesystem layout
+
+`bwrap` starts with an empty writable tmpfs as `/`. Nothing is baked into a
+container image; everything visible inside the sandbox is bind-mounted by the
+launcher or populated during activation.
+
+| Path | Source | Access | Managed by |
+|---|---|---|---|
+| `/` | fresh tmpfs | rw | launcher |
+| `/proc` | procfs | — | launcher |
+| `/dev` | devtmpfs (includes `/dev/shm`) | — | launcher |
+| `/tmp` | directory in root tmpfs (`1777`) | rw | launcher |
+| `/workspace` *(or host path when strictly below `$HOME`)* | current directory | rw | launcher |
+| host `$HOME` path | fresh host temp dir (deleted on exit) | rw | launcher |
+| `/nix/store` | host Nix store | ro | launcher |
+| `/nix/var/nix/daemon-socket` | host Nix daemon socket | ro | launcher |
+| `/run/nwrap/profile` | configured base profile | ro | launcher |
+| `/bin/sh`, `/usr/bin/env` | symlinks to `/run/nwrap/profile/bin/{sh,env}` | — | launcher |
+| `/etc` | tmpfs, populated by activation | rw | launcher + activation |
+| `/etc/hosts`, `/etc/resolv.conf` | host files (when present) | ro | launcher |
+| user mounts | host files or directories | rw/ro | config, `--mount` |
+
+Unlike an FHS layout, packages are not merged into `/bin` or `/usr/bin`. Tools
+live under `/run/nwrap/profile/bin` (analogous to NixOS's
+`/run/current-system/sw/bin`), and only `/bin/sh` and `/usr/bin/env` are linked
+for shebang compatibility.
+
+## Namespaces, privileges, and activation
+
+1. `unshare --user --map-auto` enters a user namespace where container uid 0
+   maps to the invoking user's first subordinate ID (`/etc/subuid`,
+   `/etc/subgid`) and the invoking user maps back to their own host UID/GID.
+   This requires privileged `newuidmap` and `newgidmap` helpers.
+2. `bwrap` adds PID, IPC, UTS, and (where supported) cgroup namespaces with
+   `--die-with-parent`, leaving networking shared.
+3. The environment is cleared (`--clearenv`) and rebuilt from config/`--env`
+   variables (plus `TERM` when both stdin and stdout are terminals), while the
+   launcher ignores `SIGINT` so it can clean up the disposable home on Ctrl-C.
+4. `/run/nwrap/profile/entry` starts as container root:
+   - Runs `/run/nwrap/profile/activate` via `setpriv` with zero capabilities,
+     `no-new-privs`, and a fixed environment (`PATH="$profile/bin"`,
+     `HOME=/root`), redirecting output to stderr. Failure exits with code `66`.
+   - Activation symlinks `$profile/etc/*` into `/etc` (without overwriting host
+     mounts like `/etc/hosts`), writes minimal `/etc/passwd` and `/etc/group`
+     entries for `root` and the invoking user (no NSS config or `/etc/gitconfig`
+     is provided), and executes any package `activation` scripts in
+     package-name order.
+   - `entry` then exports the profile's fixed runtime variables and `exec`s the
+     payload (or `/run/nwrap/profile/shell`) via `setpriv` as the host UID/GID
+     with all capabilities cleared and `no-new-privs` enabled.
+
+## Base profile contract
+
+`nwrap` does not build anything itself; it mounts the directory from `base` in
+`config.toml` at `/run/nwrap/profile` and expects:
+
+- `bin/` — tools added to `PATH`, including `bwrap`, `unshare`, `setpriv`, `sh`,
+  `env`, and `nix`.
+- `etc/` — entries symlinked into `/etc` during activation (e.g.,
+  `etc/ssl/certs`).
+- `entry` — executable sandbox entrypoint.
+- `shell` — executable (or symlink to executable) default interactive shell.
+- `reserved-env` *(optional)* — newline-separated variable names that users may
+  not override via config or `--env`.
+
+`lib.buildSandbox` (`lib/build-sandbox.nix`) produces a conformant profile
+containing Bash, bubblewrap, Nix, coreutils, findutils, GNU grep/sed, `cacert`,
+`util-linux`, any caller-supplied `packages`, and `interactiveShell`. Any
+package in `packages` may define an `activation` attribute pointing to an
+executable script (validated at build time and run during activation).
+
+Fixed variables listed in `reserved-env` by `lib.buildSandbox`: `PATH`, `HOME`,
+`NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `NIX_REMOTE`, `NIX_CONFIG`,
+`SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`,
+`__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`, and
+`__HM_SESS_VARS_SOURCED`.
+
+## Development & testing
+
+Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
+`bubblewrap`, and `just`; `nix` comes from the host `PATH`).
+
+```sh
+just check             # cargo fmt --check, clippy -D warnings, unit + fast tests
+just test-integration  # end-to-end sandbox tests (requires bwrap, userns, nix daemon, x86_64)
+just nix-check         # run flake checks (format, lints, tests)
+just nix-build         # build ./result/bin/nwrap (LTO, stripped)
+```
+
+End-to-end tests in `tests/integration.rs` are `#[ignore]`d by default and
+print a `SKIP:` line if host prerequisites are missing. Fixtures live in
+`tests/fixtures/` (see `tests/fixtures/README.md`). Each integration run builds
+`tests/fixtures/build-sandbox` with `--override-input sandboxLib path:<checkout>`
+so changes to `lib/build-sandbox.nix` are tested directly against the working
+tree.
