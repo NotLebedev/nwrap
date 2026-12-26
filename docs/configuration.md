@@ -70,7 +70,7 @@ Rules and constraints:
 ## Containers inside the sandbox
 
 Rootless container runtime support (Podman) is controlled by the `containers`
-option (`containers = true` in TOML or `programs.nwrap.containers = true` in
+option (`"containers": true` in the JSON config or `programs.nwrap.containers = true` in
 Home Manager). `--containers` and `--no-containers` override the configured
 value for one run; if both flags are passed, the last one wins. See
 [containers.md](containers.md) for Podman configuration, storage persistence,
@@ -153,7 +153,7 @@ or `--env` is rejected before launch. For profiles built with
   `__HM_SESS_VARS_SOURCED`
 
 The sandbox `PATH` is `/run/nwrap/profile/bin`. When container support is
-enabled (config `containers = true` or `--containers`), it is
+enabled (config `"containers": true` or `--containers`), it is
 `/run/nwrap/bin:/run/nwrap/profile/bin`; the first directory contains the
 `newuidmap`/`newgidmap` helper shims.
 
@@ -181,21 +181,22 @@ nwrap.lib.buildSandbox {
 ```
 
 Keep a GC root for the built profile, then create
-`$XDG_CONFIG_HOME/nwrap/config.toml` (default `~/.config/nwrap/config.toml`) or
+`$XDG_CONFIG_HOME/nwrap/config.json` (default `~/.config/nwrap/config.json`) or
 pass `--config <PATH>`:
 
-```toml
-base = "/nix/store/…-nwrap-sandbox-base"
-# Optional; defaults to false.
-containers = false
-mounts = [
-  "/home/alice/.pi",
-  "/srv/cache:/cache:ro",
-]
-
-[env]
-EDITOR = "nvim"
+```json
+{
+  "base": "/nix/store/…-nwrap-sandbox-base",
+  "containers": false,
+  "mounts": [
+    "/home/alice/.pi",
+    "/srv/cache:/cache:ro"
+  ],
+  "env": {
+    "EDITOR": "nvim"
+  }
+}
 ```
 
-The TOML file must exist and is parsed strictly (unknown keys are rejected).
+The JSON file must exist and is parsed strictly (unknown keys are rejected).
 There is no project-local config file.

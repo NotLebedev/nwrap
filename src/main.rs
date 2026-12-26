@@ -60,7 +60,7 @@ fn run() -> Result<ExitCode> {
 
     let cwd = std::env::current_dir().context("cannot determine the current directory")?;
     let default_config = xdg::BaseDirectories::with_prefix("nwrap")
-        .get_config_file("config.toml")
+        .get_config_file("config.json")
         .context("could not find configuration directory")?;
     let config = config::load(&options, &cwd, &default_config)?;
 

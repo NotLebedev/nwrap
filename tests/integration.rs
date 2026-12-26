@@ -37,10 +37,10 @@ static SERIAL: Mutex<()> = Mutex::new(());
 #[test]
 fn unknown_config_keys_are_rejected() {
     let dir = tempdir().expect("temp dir");
-    let config = dir.path().join("config.toml");
+    let config = dir.path().join("config.json");
     fs::write(
         &config,
-        "base = \"/nix/store/base\"\nimage = \"alpine:3.22\"\n",
+        r#"{"base": "/nix/store/base", "image": "alpine:3.22"}"#,
     )
     .expect("write config");
 
@@ -540,11 +540,11 @@ fn config_flag_uses_the_given_file() {
         return;
     };
     let dir = tempdir().expect("config directory");
-    let config = dir.path().join("my-config.toml");
+    let config = dir.path().join("my-config.json");
     fs::write(
         &config,
         format!(
-            "base = \"{}\"\n[env]\nGREETING = \"from-config\"\n",
+            r#"{{"base": "{}", "env": {{"GREETING": "from-config"}}}}"#,
             run.sandbox.base.display()
         ),
     )
@@ -596,11 +596,11 @@ fn config_rejects_base_reserved_environment() {
         return;
     };
     let dir = tempdir().expect("config directory");
-    let config = dir.path().join("bad.toml");
+    let config = dir.path().join("bad.json");
     fs::write(
         &config,
         format!(
-            "base = \"{}\"\n[env]\nHOME = \"/tmp\"\n",
+            r#"{{"base": "{}", "env": {{"HOME": "/tmp"}}}}"#,
             run.sandbox.base.display()
         ),
     )
@@ -708,10 +708,10 @@ impl Sandbox {
         let root = tempdir().expect("sandbox root");
         let home = root.path().join("home");
         let base = build_fixture_base();
-        let config = home.join(".config/nwrap/config.toml");
+        let config = home.join(".config/nwrap/config.json");
         fs::create_dir_all(config.parent().expect("config parent"))
             .expect("create config directory");
-        fs::write(&config, format!("base = \"{}\"\n", base.display())).expect("write config");
+        fs::write(&config, format!(r#"{{"base": "{}"}}"#, base.display())).expect("write config");
 
         let sandbox = Self {
             _root: root,

@@ -47,7 +47,7 @@ const CONTAINER_MOUNT_DIRS: &[&str] = &["/dev/net", "/run/nwrap/bin", "/sys", "/
 /// Host and sandbox locations the invocation is assembled from.
 #[derive(Debug, Clone)]
 pub struct Layout {
-    /// Base profile directory from `config.toml` (`bin`, `etc`, `activate`, `entry`, `shell`).
+    /// Base profile directory from `config.json` (`bin`, `etc`, `activate`, `entry`, `shell`).
     pub sandbox_base: PathBuf,
     /// Host home path, also the sandbox `$HOME` mount destination.
     pub home: PathBuf,

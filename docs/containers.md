@@ -2,7 +2,7 @@
 
 `nwrap` can run rootless container runtimes such as Podman without mounting the
 host Podman socket. Container support is disabled by default: enable it in
-config with `containers = true` (Home Manager: `programs.nwrap.containers =
+config with `"containers": true` (Home Manager: `programs.nwrap.containers =
 true;`) or per run with `--containers`. `--no-containers` overrides a
 config-enabled setting; if both CLI flags are passed, the last one wins.
 When disabled the sandbox has no container-specific mounts, helper binaries,

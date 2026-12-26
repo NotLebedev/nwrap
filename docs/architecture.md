@@ -25,7 +25,7 @@ launcher or populated during activation.
 | `/etc/hosts`, `/etc/resolv.conf` | host files (when present) | ro | launcher |
 | user mounts | host files or directories | rw/ro | config, `--mount` |
 
-When container support is enabled (config `containers = true` or `--containers`), additional
+When container support is enabled (config `"containers": true` or `--containers`), additional
 `/etc/subuid` and `/etc/subgid`, `/run/nwrap/helper`, `/run/nwrap/shim`,
 `/run/nwrap/bin/{newuidmap,newgidmap}`, `/run/nwrap/newuidmap.sock`,
 `/dev/shm`, `/sys/fs/cgroup`, `/dev/net/tun`, and `/var/tmp`). See
@@ -79,7 +79,7 @@ for shebang compatibility.
 ## Base profile contract
 
 `nwrap` does not build anything itself; it mounts the directory from `base` in
-`config.toml` at `/run/nwrap/profile` and expects:
+`config.json` at `/run/nwrap/profile` and expects:
 
 - `bin/` — tools added to `PATH`, including `bwrap`, `unshare`, `setpriv`, `sh`,
   `env`, and `nix`. With container support enabled, the launcher invokes `bin/sh`

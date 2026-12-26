@@ -1,6 +1,6 @@
 //! Configuration and environment variable loading.
 //!
-//! Reads `$XDG_CONFIG_HOME/nwrap/config.toml` (or `--config`), applies CLI
+//! Reads `$XDG_CONFIG_HOME/nwrap/config.json` (or `--config`), applies CLI
 //! overrides (mounts append, env values override), and rejects environment
 //! variables reserved by the base profile's `reserved-env` file.
 
@@ -89,7 +89,7 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
     let text =
         fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
     let raw: RawConfig =
-        toml::from_str(&text).with_context(|| format!("config file ({})", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("config file ({})", path.display()))?;
 
     if !raw.base.is_absolute() {
         bail!(
@@ -150,7 +150,7 @@ mod tests {
     fn test_paths(root: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         (
             root.path().join("project"),
-            root.path().join(".config/nwrap/config.toml"),
+            root.path().join(".config/nwrap/config.json"),
         )
     }
 
@@ -177,36 +177,36 @@ mod tests {
     }
 
     #[test]
-    fn toml_validation_rejects_unknown_keys_bad_types_and_missing_or_relative_base() {
+    fn json_validation_rejects_unknown_keys_bad_types_and_missing_or_relative_base() {
         let root = tempfile::tempdir().expect("temp dir");
         let (cwd, cfg) = test_paths(&root);
 
         assert_err(&load(&Options::default(), &cwd, &cfg), "cannot read");
 
-        for (toml, needle) in [
+        for (json, needle) in [
             (
-                "base = \"/nix/store/base\"\nimage = \"alpine\"",
+                r#"{"base": "/nix/store/base", "image": "alpine"}"#,
                 "unknown field",
             ),
             (
-                "base = \"/nix/store/base\"\n[env]\nPORT = 8080\n",
+                r#"{"base": "/nix/store/base", "env": {"PORT": 8080}}"#,
                 "invalid type",
             ),
-            ("", "missing field `base`"),
+            (r"{}", "missing field `base`"),
             (
-                "base = \"relative/profile\"\n",
+                r#"{"base": "relative/profile"}"#,
                 "base must be an absolute path",
             ),
             (
-                "base = \"/nix/store/base\"\nmounts = [\"data:/data\"]\n",
+                r#"{"base": "/nix/store/base", "mounts": ["data:/data"]}"#,
                 "non-absolute host path",
             ),
             (
-                "base = \"/nix/store/base\"\n[env]\n1BAD = \"x\"\n",
+                r#"{"base": "/nix/store/base", "env": {"1BAD": "x"}}"#,
                 "not a valid environment variable name",
             ),
         ] {
-            write(&cfg, toml);
+            write(&cfg, json);
             assert_err(&load(&Options::default(), &cwd, &cfg), needle);
         }
     }
@@ -217,12 +217,7 @@ mod tests {
         let (cwd, cfg) = test_paths(&root);
         write(
             &cfg,
-            r#"base = "/nix/store/base-profile"
-mounts = ["/cfg:/cfg:ro"]
-[env]
-BOTH = "config"
-ONLY_CONFIG = "1"
-"#,
+            r#"{"base": "/nix/store/base-profile", "mounts": ["/cfg:/cfg:ro"], "env": {"BOTH": "config", "ONLY_CONFIG": "1"}}"#,
         );
 
         let options = Options {
@@ -261,15 +256,15 @@ ONLY_CONFIG = "1"
         let (cwd, cfg) = test_paths(&root);
         write(
             &cfg,
-            "base = \"/nix/store/user-base\"\n[env]\nA = \"user\"\n",
+            r#"{"base": "/nix/store/user-base", "env": {"A": "user"}}"#,
         );
         write(
-            &cwd.join("custom.toml"),
-            "base = \"/nix/store/custom-base\"\n[env]\nA = \"custom\"\n",
+            &cwd.join("custom.json"),
+            r#"{"base": "/nix/store/custom-base", "env": {"A": "custom"}}"#,
         );
 
         let options = Options {
-            config: Some(PathBuf::from("custom.toml")),
+            config: Some(PathBuf::from("custom.json")),
             ..Options::default()
         };
         let loaded = load(&options, &cwd, &cfg).expect("load custom config");
@@ -277,7 +272,7 @@ ONLY_CONFIG = "1"
         assert_eq!(loaded.env["A"], "custom");
 
         let missing = Options {
-            config: Some(PathBuf::from("/definitely/missing.toml")),
+            config: Some(PathBuf::from("/definitely/missing.json")),
             ..Options::default()
         };
         assert_err(&load(&missing, &cwd, &cfg), "cannot read");
@@ -291,7 +286,10 @@ ONLY_CONFIG = "1"
         write(&base.join("reserved-env"), "PATH\nHOME\nNWRAP_UID\n");
         write(
             &cfg,
-            &format!("base = \"{}\"\n[env]\nHOME = \"/tmp\"\n", base.display()),
+            &format!(
+                r#"{{"base": "{}", "env": {{"HOME": "/tmp"}}}}"#,
+                base.display()
+            ),
         );
 
         assert_err(
@@ -324,7 +322,7 @@ ONLY_CONFIG = "1"
     fn tilde_hosts_are_rejected() {
         let root = tempfile::tempdir().expect("temp dir");
         let (cwd, cfg) = test_paths(&root);
-        write(&cfg, "base = \"/nix/store/base-profile\"\n");
+        write(&cfg, r#"{"base": "/nix/store/base-profile"}"#);
 
         let options = Options {
             mounts: vec!["~/.pi:/home/nixdev/.pi".to_string()],
@@ -337,13 +335,13 @@ ONLY_CONFIG = "1"
         let root = tempfile::tempdir().expect("temp dir");
         let (cwd, cfg) = test_paths(&root);
 
-        write(&cfg, "base = \"/nix/store/base-profile\"\n");
+        write(&cfg, r#"{"base": "/nix/store/base-profile"}"#);
         let config = load(&Options::default(), &cwd, &cfg).expect("default config");
         assert!(!config.containers);
 
         write(
             &cfg,
-            "base = \"/nix/store/base-profile\"\ncontainers = true\n",
+            r#"{"base": "/nix/store/base-profile", "containers": true}"#,
         );
         let config = load(&Options::default(), &cwd, &cfg).expect("enabled config");
         assert!(config.containers);
@@ -355,7 +353,7 @@ ONLY_CONFIG = "1"
         let config = load(&disable, &cwd, &cfg).expect("disable override");
         assert!(!config.containers);
 
-        write(&cfg, "base = \"/nix/store/base-profile\"\n");
+        write(&cfg, r#"{"base": "/nix/store/base-profile"}"#);
         let enable = Options {
             containers: true,
             ..Options::default()

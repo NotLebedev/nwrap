@@ -8,7 +8,7 @@ let
     inherit (cfg) packages interactiveShell;
   };
 
-  toml = pkgs.formats.toml { };
+  json = pkgs.formats.json { };
   configData = {
     base = "${base}";
     containers = cfg.containers;
@@ -59,6 +59,6 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
-    xdg.configFile."nwrap/config.toml".source = toml.generate "nwrap-config.toml" configData;
+    xdg.configFile."nwrap/config.json".source = json.generate "nwrap-config.json" configData;
   };
 }

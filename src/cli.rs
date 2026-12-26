@@ -35,7 +35,7 @@ pub struct Options {
     #[arg(long, overrides_with = "containers")]
     pub no_containers: bool,
 
-    /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.toml`
+    /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.json`
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 

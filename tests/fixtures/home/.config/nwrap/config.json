@@ -1,0 +1,7 @@
+{
+  "base": "@BASE_PROFILE@",
+  "mounts": ["@MOUNT_FIXTURE@:/mounted:ro"],
+  "env": {
+    "GREETING": "from-user-config"
+  }
+}
