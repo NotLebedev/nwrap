@@ -27,6 +27,10 @@ pub struct Options {
     )]
     pub env: Vec<(String, String)>,
 
+    /// Enable rootless container runtimes (Podman) inside the sandbox
+    #[arg(long)]
+    pub containers: bool,
+
     /// Config file to use instead of `$XDG_CONFIG_HOME/nwrap/config.toml`
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,

@@ -13,7 +13,7 @@ launcher or populated during activation.
 |---|---|---|---|
 | `/` | fresh tmpfs | rw | launcher |
 | `/proc` | procfs | — | launcher |
-| `/dev` | devtmpfs (includes `/dev/shm`) | — | launcher |
+| `/dev` | devtmpfs | — | launcher |
 | `/tmp` | directory in root tmpfs (`1777`) | rw | launcher |
 | `/workspace` *(or host path when strictly below `$HOME`)* | current directory | rw | launcher |
 | host `$HOME` path | fresh host temp dir (deleted on exit) | rw | launcher |
@@ -24,6 +24,12 @@ launcher or populated during activation.
 | `/etc` | tmpfs, populated by activation | rw | launcher + activation |
 | `/etc/hosts`, `/etc/resolv.conf` | host files (when present) | ro | launcher |
 | user mounts | host files or directories | rw/ro | config, `--mount` |
+
+With `--containers`, additional container-specific paths are added (filtered
+`/etc/subuid` and `/etc/subgid`, `/run/nwrap/helper`, `/run/nwrap/shim`,
+`/run/nwrap/bin/{newuidmap,newgidmap}`, `/run/nwrap/newuidmap.sock`,
+`/dev/shm`, `/sys/fs/cgroup`, `/dev/net/tun`, and `/var/tmp`). See
+[containers.md](containers.md).
 
 Unlike an FHS layout, packages are not merged into `/bin` or `/usr/bin`. Tools
 live under `/run/nwrap/profile/bin` (analogous to NixOS's
@@ -41,7 +47,25 @@ for shebang compatibility.
 3. The environment is cleared (`--clearenv`) and rebuilt from config/`--env`
    variables (plus `TERM` when both stdin and stdout are terminals), while the
    launcher ignores `SIGINT` so it can clean up the disposable home on Ctrl-C.
-4. `/run/nwrap/profile/entry` starts as container root:
+4. With `--containers`, the launcher opens the sibling binaries
+   `nwrap-helper` and `nwrap-shim` on inherited fds and `bwrap` mounts them at
+   `/run/nwrap/helper` and `/run/nwrap/shim`. `bwrap` then executes
+   `/run/nwrap/helper --entry <payload>`. While still outer root, the helper:
+   - creates `/run/nwrap/bin/newuidmap` and `/run/nwrap/bin/newgidmap` symlinks
+     to `/run/nwrap/shim`;
+   - starts `/run/nwrap/helper --broker` in the background. The broker reads the
+     outer namespace's `/proc/self/{uid,gid}_map`, binds
+     `/run/nwrap/newuidmap.sock` mode `0666`, and serves mapping requests from
+     the shim, translating host subordinate IDs into parent sandbox namespace
+     IDs and writing `/proc/<pid>/{uid,gid}_map` (never denying `setgroups`);
+   - ignores foreground terminal signals so Ctrl-C in the payload does not kill
+     the broker, then execs `/run/nwrap/profile/entry` with the payload
+     arguments.
+   Without `--containers`, `bwrap` execs `/run/nwrap/profile/entry` directly;
+   the helper, shim, socket, filtered subuid files, and container mounts are
+   absent. See [containers.md](containers.md) for the full container-support
+   architecture and isolation trade-offs.
+5. `/run/nwrap/profile/entry` starts as container root:
    - Runs `/run/nwrap/profile/activate` via `setpriv` with zero capabilities,
      `no-new-privs`, and a fixed environment (`PATH="$profile/bin"`,
      `HOME=/root`), redirecting output to stderr. Failure exits with code `66`.
@@ -53,14 +77,15 @@ for shebang compatibility.
    - `entry` then exports the profile's fixed runtime variables and `exec`s the
      payload (or `/run/nwrap/profile/shell`) via `setpriv` as the host UID/GID
      with all capabilities cleared and `no-new-privs` enabled.
-
 ## Base profile contract
 
 `nwrap` does not build anything itself; it mounts the directory from `base` in
 `config.toml` at `/run/nwrap/profile` and expects:
 
 - `bin/` — tools added to `PATH`, including `bwrap`, `unshare`, `setpriv`, `sh`,
-  `env`, and `nix`.
+  `env`, and `nix`. With `--containers`, the launcher invokes `bin/sh` to open
+  the helper and shim binaries on fds 3 and 4; without it, it runs `bin/unshare`
+  directly.
 - `etc/` — entries symlinked into `/etc` during activation (e.g.,
   `etc/ssl/certs`).
 - `entry` — executable sandbox entrypoint.
@@ -78,7 +103,9 @@ Fixed variables listed in `reserved-env` by `lib.buildSandbox`: `PATH`, `HOME`,
 `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `NIX_REMOTE`, `NIX_CONFIG`,
 `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`,
 `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`, and
-`__HM_SESS_VARS_SOURCED`.
+`__HM_SESS_VARS_SOURCED`. At runtime `PATH` is
+`/run/nwrap/profile/bin`, or `/run/nwrap/bin:/run/nwrap/profile/bin` with
+`--containers`.
 
 ## Development & testing
 

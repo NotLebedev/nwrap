@@ -132,6 +132,7 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 |---|---|
 | `-m`, `--mount <SPEC>` | Extra bind mount (repeatable). Forms: `HOST:CONTAINER[:ro\|rw]` or `CONTAINER[:ro\|rw]` (same path on host and in sandbox). Default mode is `rw`. |
 | `-e`, `--env <KEY=VALUE>` | Extra environment variable (repeatable). Overrides configured values; names reserved by the base profile are rejected. |
+| `--containers` | Enable rootless container runtime support (helper/shim binaries, filtered subordinate IDs, and container mounts). Off by default. See [docs/containers.md](docs/containers.md). |
 | `--config <PATH>` | Alternate config file path (overrides the Home Manager-managed config). |
 | `-- <COMMAND>...` | Command to run (defaults to `interactiveShell`). |
 
@@ -150,6 +151,23 @@ See [docs/configuration.md](docs/configuration.md) for mount rules, custom
 package activation scripts, reserved environment variables, exit codes, and
 standalone (non-Home Manager) usage.
 
+### Rootless containers (optional)
+
+Container runtime support is opt-in with `--containers`:
+
+```sh
+nwrap --containers -- podman run --rm alpine id
+```
+
+Without the flag, Podman/other nested runtimes are unsupported and `nwrap` adds
+no container-specific mounts, helper binaries, shims, or subordinate-ID files.
+With the flag, `nwrap` provides rootless Podman support without mounting the
+host Podman socket: a nested user-namespace broker translates the invoking
+user's subordinate IDs, and the sandbox gains the runtime mounts container
+tools need. See [docs/containers.md](docs/containers.md) for Podman
+configuration, storage persistence, networking, architecture, and isolation
+trade-offs.
+
 ## How it works (overview)
 
 - **Empty tmpfs root**: `bwrap` starts from a fresh tmpfs `/` with `/proc`,
@@ -162,10 +180,15 @@ standalone (non-Home Manager) usage.
 - **Shared Nix**: `/nix/store` and `/nix/var/nix/daemon-socket` are mounted
   read-only and `NIX_REMOTE=daemon` is set. Base tools live in
   `/run/nwrap/profile/bin` (with `/bin/sh` and `/usr/bin/env` symlinks).
+- **Optional containers**: with `--containers`, a separate helper binary
+  (`nwrap-helper`) starts a namespace broker and a separate shim
+  (`nwrap-shim`) is exposed as `newuidmap`/`newgidmap`, allowing rootless
+  Podman inside the sandbox. See [docs/containers.md](docs/containers.md).
 - **Isolation**: runs in separate user, PID, IPC, UTS, and cgroup namespaces
   with networking shared. A brief capability-free activation step sets up
   `/etc/passwd`, `/etc/group`, and any package activation scripts as sandbox
   root before dropping to your host UID/GID with no capabilities.
 
 See [docs/architecture.md](docs/architecture.md) for the full filesystem layout,
-base profile contract, activation details, and development/testing guide.
+base profile contract, activation details, and development/testing guide, and
+[docs/containers.md](docs/containers.md) for the container-support design.

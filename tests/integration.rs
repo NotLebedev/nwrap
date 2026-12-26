@@ -18,6 +18,11 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use tempfile::{TempDir, tempdir};
 
+#[test]
+fn helper_binaries_are_built() {
+    assert!(Path::new(env!("CARGO_BIN_EXE_nwrap-helper")).is_file());
+    assert!(Path::new(env!("CARGO_BIN_EXE_nwrap-shim")).is_file());
+}
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
 static SANDBOX: OnceLock<Option<Sandbox>> = OnceLock::new();
@@ -170,6 +175,99 @@ fn base_profile_shell_is_the_configured_interpreter() {
         fs::canonicalize(run.sandbox.base.join("shell")).expect("resolve the base shell link");
     assert!(shell.starts_with("/nix/store"), "{}", shell.display());
     assert_eq!(shell.file_name().and_then(|n| n.to_str()), Some("zsh"));
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn runtime_mounts_and_nested_user_namespaces_work() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let (Some((uid_start, uid_count)), Some((gid_start, gid_count))) =
+        (subid_range("/etc/subuid"), subid_range("/etc/subgid"))
+    else {
+        eprintln!("SKIP: cannot find subordinate ID ranges");
+        return;
+    };
+    if uid_count < 2 || gid_count < 2 {
+        eprintln!("SKIP: subordinate ID ranges need at least two IDs");
+        return;
+    }
+    let uid_next = uid_start.checked_add(1).expect("subuid start");
+    let gid_next = gid_start.checked_add(1).expect("subgid start");
+    let tun_check = if Path::new("/dev/net/tun").exists() {
+        "test -c /dev/net/tun; "
+    } else {
+        ""
+    };
+
+    let probe = format!(
+        concat!(
+            "set -e; ",
+            "test -x /run/nwrap/helper; ",
+            "test -x /run/nwrap/shim; ",
+            "test \"$(readlink /run/nwrap/bin/newuidmap)\" = /run/nwrap/shim; ",
+            "test \"$(readlink /run/nwrap/bin/newgidmap)\" = /run/nwrap/shim; ",
+            "test \"$(command -v newuidmap)\" = /run/nwrap/bin/newuidmap; ",
+            "test \"$(command -v newgidmap)\" = /run/nwrap/bin/newgidmap; ",
+            "test -S /run/nwrap/newuidmap.sock; ",
+            "test -d /sys/fs/cgroup; ",
+            "test \"$(stat -c %a /dev/shm)\" = 1777; ",
+            "test \"$(stat -c %a /var/tmp)\" = 1777; ",
+            "test \"$(cut -d: -f1 /etc/subuid | sort -u)\" = \"$(id -un)\"; ",
+            "test \"$(cut -d: -f1 /etc/subgid | sort -u)\" = \"$(id -un)\"; ",
+            "{}",
+            "unshare --user --map-users=0:{}:1 --map-users=1:{}:1 ",
+            "--map-groups=0:{}:1 --map-groups=1:{}:1 -- ",
+            "sh -c 'cat /proc/self/uid_map; cat /proc/self/gid_map' > /tmp/nested-maps; ",
+            "test \"$(grep -Ec '^[[:space:]]*[01][[:space:]]+[01][[:space:]]+1$' ",
+            "/tmp/nested-maps)\" = 4; ",
+            "grep -Eq '^[[:space:]]*0[[:space:]]+0[[:space:]]+1$' /tmp/nested-maps; ",
+            "grep -Eq '^[[:space:]]*1[[:space:]]+1[[:space:]]+1$' /tmp/nested-maps",
+        ),
+        tun_check, uid_start, uid_next, gid_start, gid_next,
+    );
+    let out = run.nwrap(&["--containers", "--", "sh", "-c", &probe]);
+    assert_exit(&out, 0);
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn default_mode_excludes_container_support() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let probe = concat!(
+        "set -e; ",
+        "test ! -e /run/nwrap/helper; ",
+        "test ! -e /run/nwrap/shim; ",
+        "test ! -e /run/nwrap/bin; ",
+        "test ! -e /run/nwrap/newuidmap.sock; ",
+        "test ! -e /etc/subuid; ",
+        "test ! -e /etc/subgid; ",
+        "test ! -e /sys/fs/cgroup; ",
+        "test ! -e /var/tmp; ",
+        "test ! -e /dev/net/tun; ",
+        "case \":$PATH:\" in *:/run/nwrap/bin:*) exit 1;; esac"
+    );
+    let out = run.sh(probe);
+    assert_exit(&out, 0);
+}
+
+/// Parse the first subordinate-ID range for the invoking user in `path`.
+fn subid_range(path: &str) -> Option<(u32, u32)> {
+    let name = host_username();
+    let contents = fs::read_to_string(path).ok()?;
+    for line in contents.lines() {
+        let mut fields = line.split(':');
+        if fields.next() != Some(name.as_str()) {
+            continue;
+        }
+        let start = fields.next()?.trim().parse::<u32>().ok()?;
+        let count = fields.next()?.trim().parse::<u32>().ok()?;
+        return Some((start, count));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

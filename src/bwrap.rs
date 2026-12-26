@@ -7,6 +7,7 @@
 //! UID/GID for bind-mounted files and the unprivileged payload.
 
 use crate::config::Config;
+use crate::containers::{GuestIds, HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH};
 use crate::mount::Mode;
 use crate::userns::Identity;
 use anyhow::{Context, Result};
@@ -20,7 +21,7 @@ const WORKSPACE: &str = "/workspace";
 /// Stable sandbox path for the base profile, like NixOS's `/run/current-system/sw`.
 const PROFILE: &str = "/run/nwrap/profile";
 const PROFILE_BIN: &str = "/run/nwrap/profile/bin";
-const PROFILE_ENTRY: &str = "/run/nwrap/profile/entry";
+pub(crate) const PROFILE_ENTRY: &str = "/run/nwrap/profile/entry";
 const PROFILE_SHELL: &str = "/run/nwrap/profile/shell";
 
 /// Mount points whose ancestors the payload must be able to traverse.
@@ -39,6 +40,10 @@ const MOUNT_DIRS: &[&str] = &[
     "/nix/var/nix",
 ];
 
+/// Extra directories created for `--containers` (cgroup inspection, TUN device,
+/// helper shims, and private temp storage).
+const CONTAINER_MOUNT_DIRS: &[&str] = &["/dev/net", "/run/nwrap/bin", "/sys", "/sys/fs", "/var"];
+
 /// Host and sandbox locations the invocation is assembled from.
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -53,11 +58,14 @@ pub struct Layout {
     /// Sandbox path for `workspace`: the same host path when strictly below
     /// `home`, otherwise `/workspace`.
     pub workspace_target: PathBuf,
+    /// Filtered subordinate-ID files, present only with `--containers`.
+    pub guest_ids: Option<GuestIds>,
 }
 
 /// Choose where the working directory is mounted. A directory strictly below
 /// the host home keeps its host path; the home directory itself is not used as
 /// a target because that would replace the disposable home with the real one.
+#[must_use]
 pub fn workspace_target(workspace: &Path, home: &Path) -> PathBuf {
     match workspace.strip_prefix(home) {
         Ok(relative) if !relative.as_os_str().is_empty() => workspace.to_path_buf(),
@@ -128,8 +136,43 @@ pub fn run_argv(
     interactive: bool,
     term: Option<&OsStr>,
 ) -> Vec<OsString> {
+    let containers = layout.guest_ids.is_some();
     let mut argv = Argv::new();
+    push_root_layout(&mut argv, containers);
 
+    let mut known_dirs: HashSet<PathBuf> = ["/tmp"]
+        .into_iter()
+        .chain(containers.then_some("/var/tmp"))
+        .chain(MOUNT_DIRS.iter().copied())
+        .chain(
+            containers
+                .then_some(CONTAINER_MOUNT_DIRS)
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
+        .map(PathBuf::from)
+        .collect();
+    let mut mounted: Vec<PathBuf> = if containers {
+        vec![PathBuf::from("/sys/fs/cgroup")]
+    } else {
+        Vec::new()
+    };
+    push_mounts(&mut argv, config, layout, &mut known_dirs, &mut mounted);
+    push_environment(
+        &mut argv,
+        config,
+        layout,
+        ids,
+        containers,
+        interactive,
+        term,
+    );
+    push_command(&mut argv, config, containers);
+    argv.0
+}
+
+fn push_root_layout(argv: &mut Argv, containers: bool) {
     // The user namespace already exists, so no `--unshare-user` here.
     for flag in [
         "--unshare-pid",
@@ -144,19 +187,31 @@ pub fn run_argv(
     argv.pair("--tmpfs", "/");
     argv.pair("--proc", "/proc");
     argv.pair("--dev", "/dev");
+    if containers {
+        argv.dir("0755", "/dev/net");
+        argv.pair("--perms", "1777");
+        argv.pair("--tmpfs", "/dev/shm");
+    }
     argv.dir("1777", "/tmp");
     for path in MOUNT_DIRS {
         argv.dir("0755", path);
     }
+    if containers {
+        for path in CONTAINER_MOUNT_DIRS {
+            argv.dir("0755", path);
+        }
+        argv.dir("1777", "/var/tmp");
+    }
+}
 
-    let mut known_dirs: HashSet<PathBuf> = ["/tmp"]
-        .into_iter()
-        .chain(MOUNT_DIRS.iter().copied())
-        .map(PathBuf::from)
-        .collect();
-    let mut mounted = Vec::new();
-
-    push_tmpfs_ancestors(&mut argv, &layout.home, &mut known_dirs, &mounted);
+fn push_mounts(
+    argv: &mut Argv,
+    config: &Config,
+    layout: &Layout,
+    known_dirs: &mut HashSet<PathBuf>,
+    mounted: &mut Vec<PathBuf>,
+) {
+    push_tmpfs_ancestors(argv, &layout.home, known_dirs, mounted);
     argv.pair("--chdir", &layout.workspace_target);
 
     argv.triple("--ro-bind", "/nix/store", "/nix/store");
@@ -168,14 +223,29 @@ pub fn run_argv(
     argv.triple("--ro-bind", &layout.sandbox_base, PROFILE);
     mounted.push(PathBuf::from(PROFILE));
 
+    if let Some(guest_ids) = &layout.guest_ids {
+        // The mapping helper and newuidmap/newgidmap shims are separate
+        // binaries passed on inherited fds by `run`.
+        argv.push("--perms");
+        argv.push("0555");
+        argv.triple("--ro-bind-data", "3", HELPER_PATH);
+        argv.push("--perms");
+        argv.push("0555");
+        argv.triple("--ro-bind-data", "4", SHIM_PATH);
+
+        argv.triple("--ro-bind", &guest_ids.subuid, "/etc/subuid");
+        argv.triple("--ro-bind", &guest_ids.subgid, "/etc/subgid");
+        argv.triple("--ro-bind-try", "/sys/fs/cgroup", "/sys/fs/cgroup");
+        argv.triple("--dev-bind-try", "/dev/net/tun", "/dev/net/tun");
+    }
+
     // NixOS has exactly two FHS entry points because shebangs hardcode them.
     argv.triple("--symlink", format!("{PROFILE_BIN}/sh"), "/bin/sh");
     argv.triple("--symlink", format!("{PROFILE_BIN}/env"), "/usr/bin/env");
     argv.triple("--ro-bind-try", "/etc/hosts", "/etc/hosts");
     argv.triple("--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf");
-
     for mount in &config.mounts {
-        push_tmpfs_ancestors(&mut argv, &mount.container, &mut known_dirs, &mounted);
+        push_tmpfs_ancestors(argv, &mount.container, known_dirs, mounted);
         let flag = match mount.mode {
             Mode::ReadWrite => "--bind",
             Mode::ReadOnly => "--ro-bind",
@@ -183,7 +253,17 @@ pub fn run_argv(
         argv.triple(flag, &mount.host, &mount.container);
         mounted.push(mount.container.clone());
     }
+}
 
+fn push_environment(
+    argv: &mut Argv,
+    config: &Config,
+    layout: &Layout,
+    ids: &Identity,
+    containers: bool,
+    interactive: bool,
+    term: Option<&OsStr>,
+) {
     // Do not inherit host env: only config, `--env`, and launcher vars pass through.
     argv.push("--clearenv");
     for (key, value) in &config.env {
@@ -193,13 +273,25 @@ pub fn run_argv(
     argv.setenv("NWRAP_GID", ids.gid.to_string());
     argv.setenv("NWRAP_USER", &ids.name);
     argv.setenv("HOME", &layout.home);
-    argv.setenv("PATH", PROFILE_BIN);
+    let path = if containers {
+        format!("{SHIM_DIR}:{PROFILE_BIN}")
+    } else {
+        PROFILE_BIN.to_owned()
+    };
+    argv.setenv("PATH", path);
     if interactive && let Some(term) = term {
         argv.setenv("TERM", term);
     }
+}
 
+fn push_command(argv: &mut Argv, config: &Config, containers: bool) {
     argv.push("--");
-    argv.push(PROFILE_ENTRY);
+    if containers {
+        argv.push(HELPER_PATH);
+        argv.push(HELPER_ENTRY_FLAG);
+    } else {
+        argv.push(PROFILE_ENTRY);
+    }
     if config.command.is_empty() {
         argv.push(PROFILE_SHELL);
     } else {
@@ -207,7 +299,6 @@ pub fn run_argv(
             argv.push(arg);
         }
     }
-    argv.0
 }
 
 /// `unshare` arguments that create the user namespace and map container root
@@ -223,17 +314,36 @@ fn user_namespace_args(ids: &Identity) -> [String; 6] {
     ]
 }
 
-/// Run `bwrap` inside the prepared user namespace.
 pub fn run(layout: &Layout, ids: &Identity, argv: &[OsString]) -> Result<ExitCode> {
-    let status = Command::new(layout.sandbox_base.join("bin/unshare"))
+    let profile_unshare = layout.sandbox_base.join("bin/unshare");
+    let profile_bwrap = layout.sandbox_base.join("bin/bwrap");
+    let containers = layout.guest_ids.is_some();
+    let mut command = if containers {
+        let exe = std::env::current_exe().context("cannot locate the nwrap executable")?;
+        let helper = exe.with_file_name("nwrap-helper");
+        let shim = exe.with_file_name("nwrap-shim");
+        let shell = layout.sandbox_base.join("bin/sh");
+        let mut command = Command::new(shell);
+        command
+            .arg("-c")
+            .arg(r#"exec 3<"$1"; exec 4<"$2"; shift 2; exec "$@""#)
+            .arg("sh")
+            .arg(helper)
+            .arg(shim)
+            .arg(&profile_unshare);
+        command
+    } else {
+        Command::new(&profile_unshare)
+    };
+
+    let status = command
         .args(user_namespace_args(ids))
-        .arg(layout.sandbox_base.join("bin/bwrap"))
+        .arg(&profile_bwrap)
         .args(argv)
         .status()
-        .context("cannot run the sandbox")?;
+        .with_context(|| format!("cannot run the sandbox via {}", profile_unshare.display()))?;
     Ok(ExitCode::from(status_code(status)))
 }
-
 /// Status a child process implies: its exit code, or `128 + signal` when killed.
 fn status_code(status: ExitStatus) -> u8 {
     use std::os::unix::process::ExitStatusExt;
@@ -267,6 +377,17 @@ mod tests {
             sandbox_home: PathBuf::from("/tmp/home.abc"),
             workspace: PathBuf::from("/work/project"),
             workspace_target: PathBuf::from("/workspace"),
+            guest_ids: None,
+        }
+    }
+
+    fn container_layout() -> Layout {
+        Layout {
+            guest_ids: Some(GuestIds {
+                subuid: PathBuf::from("/tmp/nwrap-subids.abc/subuid"),
+                subgid: PathBuf::from("/tmp/nwrap-subids.abc/subgid"),
+            }),
+            ..layout()
         }
     }
 
@@ -299,6 +420,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             command: command.iter().map(|value| (*value).to_string()).collect(),
+            containers: false,
         }
     }
 
@@ -306,13 +428,17 @@ mod tests {
         argv.iter().map(|arg| arg.to_str().unwrap()).collect()
     }
 
+    fn has_windows<'a>(argv: &'a [&'a str], needle: &'a [&'a str]) -> bool {
+        argv.windows(needle.len()).any(|window| window == needle)
+    }
+
     #[test]
-    fn argv_starts_with_namespaces_and_root_tmpfs() {
+    fn base_mode_has_no_container_surface() {
         let owned = run_argv(&plan(&["nix", "develop"]), &layout(), &IDS, false, None);
         let argv = argv_strs(&owned);
-        let split = argv.iter().position(|arg| *arg == "--chdir").unwrap();
+
         assert_eq!(
-            &argv[..split],
+            &argv[..6],
             [
                 "--unshare-pid",
                 "--unshare-ipc",
@@ -320,61 +446,44 @@ mod tests {
                 "--unshare-cgroup-try",
                 "--die-with-parent",
                 "--tmpfs",
-                "/",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--perms",
-                "1777",
-                "--dir",
-                "/tmp",
-                "--perms",
-                "0755",
-                "--dir",
-                "/bin",
-                "--perms",
-                "0755",
-                "--dir",
-                "/usr",
-                "--perms",
-                "0755",
-                "--dir",
-                "/usr/bin",
-                "--perms",
-                "0755",
-                "--dir",
-                "/etc",
-                "--perms",
-                "0755",
-                "--dir",
-                "/home",
-                "--perms",
-                "0755",
-                "--dir",
-                "/run",
-                "--perms",
-                "0755",
-                "--dir",
-                "/run/nwrap",
-                "--perms",
-                "0755",
-                "--dir",
-                "/nix",
-                "--perms",
-                "0755",
-                "--dir",
-                "/nix/var",
-                "--perms",
-                "0755",
-                "--dir",
-                "/nix/var/nix",
             ]
         );
+        for absent in [
+            "/dev/net",
+            "/dev/shm",
+            "/sys",
+            "/var/tmp",
+            "/run/nwrap/bin",
+            "/run/nwrap/helper",
+            "/run/nwrap/shim",
+            "/run/nwrap/newuidmap.sock",
+            "/etc/subuid",
+            "/etc/subgid",
+            "/sys/fs/cgroup",
+            "/dev/net/tun",
+            "--ro-bind-data",
+        ] {
+            assert!(
+                !argv.contains(&absent),
+                "base argv unexpectedly contains {absent}"
+            );
+        }
+        assert!(has_windows(
+            &argv,
+            &["--setenv", "PATH", "/run/nwrap/profile/bin"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--", "/run/nwrap/profile/entry", "nix", "develop"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--ro-bind-try", "/etc/hosts", "/etc/hosts"]
+        ));
     }
 
     #[test]
-    fn argv_mounts_ancestors_and_environment() {
+    fn base_argv_mounts_ancestors_and_user_mounts() {
         let owned = run_argv(&plan(&["nix", "develop"]), &layout(), &IDS, false, None);
         let argv = argv_strs(&owned);
         let split = argv.iter().position(|arg| *arg == "--chdir").unwrap();
@@ -458,6 +567,69 @@ mod tests {
                 "develop",
             ]
         );
+    }
+
+    #[test]
+    fn container_mode_adds_helper_mounts_and_subids() {
+        let mut config = plan(&["true"]);
+        config.containers = true;
+        let owned = run_argv(&config, &container_layout(), &IDS, false, None);
+        let argv = argv_strs(&owned);
+
+        assert!(has_windows(
+            &argv,
+            &["--perms", "1777", "--tmpfs", "/dev/shm"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--perms", "1777", "--dir", "/var/tmp"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--perms", "0755", "--dir", "/dev/net"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--perms", "0755", "--dir", "/run/nwrap/bin"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--dev-bind-try", "/dev/net/tun", "/dev/net/tun"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--ro-bind-try", "/sys/fs/cgroup", "/sys/fs/cgroup"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--ro-bind", "/tmp/nwrap-subids.abc/subuid", "/etc/subuid"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--ro-bind", "/tmp/nwrap-subids.abc/subgid", "/etc/subgid"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &[
+                "--perms",
+                "0555",
+                "--ro-bind-data",
+                "3",
+                "/run/nwrap/helper"
+            ]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--perms", "0555", "--ro-bind-data", "4", "/run/nwrap/shim"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--setenv", "PATH", "/run/nwrap/bin:/run/nwrap/profile/bin"]
+        ));
+        assert!(has_windows(
+            &argv,
+            &["--", "/run/nwrap/helper", "--entry", "true"]
+        ));
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub struct Config {
     pub env: BTreeMap<String, String>,
     /// Command to execute (CLI only).
     pub command: Vec<String>,
+    /// Whether rootless container support is enabled (CLI only).
+    pub containers: bool,
 }
 
 /// Parse `KEY=VALUE` for `--env` (used as a `clap` `value_parser`).
@@ -124,6 +126,7 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
         mounts,
         env,
         command: options.command.clone(),
+        containers: options.containers,
     })
 }
 

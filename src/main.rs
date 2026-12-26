@@ -2,13 +2,6 @@
 //! file, resolves them into a `Config`, and runs `bwrap` with the resolved
 //! arguments.
 
-mod bwrap;
-mod cli;
-mod config;
-mod mount;
-mod signal;
-mod userns;
-
 use std::fmt;
 use std::fs;
 use std::io::{self, IsTerminal};
@@ -18,8 +11,11 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
-use bwrap::Layout;
-use signal::IgnoreSigint;
+use nwrap::bwrap::{self, Layout};
+use nwrap::config;
+use nwrap::containers;
+use nwrap::signal::IgnoreSigint;
+use nwrap::{cli, mount, userns};
 
 #[derive(Debug)]
 struct ExitError {
@@ -85,12 +81,20 @@ fn run() -> Result<ExitCode> {
         .context("cannot create a temporary home directory")?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
+    let (guest_ids, _guest_ids_dir) = if config.containers {
+        let (dir, ids) = containers::prepare_guest_ids(&identity)?;
+        (Some(ids), Some(dir))
+    } else {
+        (None, None)
+    };
+
     let layout = Layout {
         sandbox_base,
         home: host_home,
         sandbox_home: sandbox_home.path().to_path_buf(),
         workspace: cwd,
         workspace_target,
+        guest_ids,
     };
 
     let term = std::env::var_os("TERM");

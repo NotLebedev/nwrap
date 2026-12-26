@@ -58,14 +58,21 @@ Rules and constraints:
   launching. `nwrap` never creates files or directories outside its disposable
   home.
 - **Mount-point creation**:
-  - Inside the disposable `$HOME`, missing parent directories and mount-point
-    stubs (empty file or directory matching the source type) are created
-    automatically.
-  - Inside another host bind mount (for example, nesting a mount inside your
-    project directory), `nwrap` refuses to modify the host tree — the target
-    path must already exist with the same type (file or directory).
+    - Inside the disposable `$HOME`, missing parent directories and mount-point
+      stubs (empty file or directory matching the source type) are created
+      automatically.
+    - Inside another host bind mount (for example, nesting a mount inside your
+      project directory), `nwrap` refuses to modify the host tree — the target
+      path must already exist with the same type (file or directory).
 - **Order**: configured mounts are applied in order, followed by CLI `--mount`
   flags.
+
+## Containers inside the sandbox
+
+Rootless container runtime support (Podman) is opt-in with `--containers`. See
+[containers.md](containers.md) for Podman configuration, storage persistence,
+networking, the nested user-namespace helper architecture, and isolation
+trade-offs.
 
 ## Custom activation scripts
 
@@ -142,14 +149,18 @@ or `--env` is rejected before launch. For profiles built with
 - `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`,
   `__HM_SESS_VARS_SOURCED`
 
+The sandbox `PATH` is `/run/nwrap/profile/bin`. With `--containers`, it is
+`/run/nwrap/bin:/run/nwrap/profile/bin`; the first directory contains the
+`newuidmap`/`newgidmap` helper shims.
+
 ## Exit codes
 
-| Code | Meaning |
-|---|---|
-| `0` | Command exited cleanly |
-| `1` | Usage, config, mount, user-namespace, or I/O error |
-| `2` | Nix daemon socket missing or unreachable |
-| `66` | Sandbox activation script failed |
+| Code  | Meaning                                                           |
+| ----- | ----------------------------------------------------------------- |
+| `0`   | Command exited cleanly                                            |
+| `1`   | Usage, config, mount, user-namespace, or I/O error                |
+| `2`   | Nix daemon socket missing or unreachable                          |
+| `66`  | Sandbox activation script failed                                  |
 | other | Exit status of the command (`128 + signal` if killed by a signal) |
 
 ## Standalone setup (without Home Manager)

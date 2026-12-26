@@ -1,0 +1,162 @@
+# Containers inside the sandbox
+
+`nwrap` can run rootless container runtimes such as Podman without mounting the
+host Podman socket. This feature is opt-in: pass `--containers` to `nwrap`.
+Without the flag the sandbox has no container-specific mounts, helper binaries,
+shims, or subordinate-ID files.
+
+```sh
+nwrap --containers -- podman run --rm alpine id
+```
+
+## What `--containers` adds
+
+| Need | Provided by `nwrap --containers` |
+|---|---|
+| cgroup inspection | host `/sys/fs/cgroup` read-only when present |
+| shared-memory locks | fresh tmpfs `/dev/shm` mode `1777` |
+| rootless networking | host `/dev/net/tun` device bind when present |
+| temporary storage | writable `/var/tmp` mode `1777` |
+| subordinate IDs | filtered `/etc/subuid` and `/etc/subgid` containing only the invoking user's ranges |
+| ID mapping | `/run/nwrap/helper` broker, `/run/nwrap/shim`, and `newuidmap`/`newgidmap` symlinks |
+
+With the flag, `PATH` becomes
+`/run/nwrap/bin:/run/nwrap/profile/bin`; otherwise it is
+`/run/nwrap/profile/bin`. The base profile itself is unchanged: Podman is an
+extra package (`programs.nwrap.packages = [ pkgs.podman ];` or
+`lib.buildSandbox { packages = [ pkgs.podman ]; }`).
+
+## Podman configuration
+
+On NixOS, expose the host container configuration (policy, registries, and
+storage defaults):
+
+```nix
+programs.nwrap.packages = [ pkgs.podman ];
+programs.nwrap.mounts = [
+  # NixOS keeps these symlinks in /etc/static/containers.
+  "/etc/static/containers:/etc/containers:ro"
+];
+```
+
+On non-NixOS hosts, mount `/etc/containers:/etc/containers:ro` instead. Without
+it Podman cannot find `policy.json` or registries. The host user's entries in
+`/etc/subuid` and `/etc/subgid` are still required for the outer sandbox
+(`nwrap` requires them even without `--containers`); only the invoking user's
+ranges are copied into the sandbox's `/etc/subuid` and `/etc/subgid`.
+
+Podman storage lives under the disposable `$HOME` by default, so pulled images
+and containers disappear when `nwrap` exits. To keep them between runs, mount
+host directories at the same paths (create them on the host first):
+
+```nix
+programs.nwrap.mounts = [
+  "/etc/static/containers:/etc/containers:ro"
+  "${config.home.homeDirectory}/.local/share/containers"
+  "${config.home.homeDirectory}/.config/containers"
+];
+```
+
+Container networking uses `/dev/net/tun` when present. If the host has no TUN
+device, rootless networking is unavailable; use `--network=none` or provide an
+appropriate device mount. `XDG_RUNTIME_DIR` is not inherited from the host;
+Podman uses a writable fallback inside the sandbox.
+
+Do not mount the host Podman socket as a substitute. A host socket lets sandbox
+containers ask the host daemon to access host paths outside the sandbox, and
+breaks workspace path assumptions for directories mounted at `/workspace`.
+
+## Architecture
+
+With `--containers`, the launcher passes two sibling binaries from the `nwrap`
+package into the sandbox on inherited file descriptors:
+
+```text
+host nwrap
+  +-- nwrap-helper (fd 3 -> /run/nwrap/helper)
+  +-- nwrap-shim   (fd 4 -> /run/nwrap/shim)
+  `-- host unshare --map-auto --map-user=<uid> --map-group=<gid> --setuid=0 --setgid=0
+        `-- bwrap ... -- /run/nwrap/helper --entry <payload>
+              `-- /run/nwrap/profile/entry
+                    |-- activate (capabilities dropped)
+                    `-- payload as <uid>/<gid> (capabilities cleared)
+                          `-- podman
+                                `-- /run/nwrap/bin/newuidmap -> /run/nwrap/shim
+                                      `-- broker (outer-root child)
+```
+
+1. The host launcher opens `nwrap-helper` on fd 3 and `nwrap-shim` on fd 4
+   through the profile's `/run/nwrap/profile/bin/sh`, then `exec`s `unshare`
+   and `bwrap`. Without `--containers` it invokes `unshare` directly.
+2. `bwrap` mounts the helper and shim read-only from those file descriptors at
+   `/run/nwrap/helper` and `/run/nwrap/shim`. The entry helper runs as root in
+   the outer sandbox user namespace (host subordinate UID/GID, not host root).
+3. The helper creates `/run/nwrap/bin/newuidmap` and
+   `/run/nwrap/bin/newgidmap` symlinks to `/run/nwrap/shim`, starts
+   `/run/nwrap/helper --broker` in the background, waits for the socket
+   `/run/nwrap/newuidmap.sock` mode `0666`, and then `exec`s the normal
+   `/run/nwrap/profile/entry` with the payload arguments.
+4. The profile entry runs activation with all capabilities dropped, then drops
+   to the invoking user's UID/GID with no capabilities and `no-new-privs`.
+5. When Podman (or another nested runtime) calls `newuidmap`/`newgidmap`, the
+   shim parses the standard arguments and sends one ASCII request over the
+   Unix socket:
+
+   ```text
+   <uid|gid> <pid> <inner> <host> <count> [<inner> <host> <count> ...]
+   ```
+
+   The broker replies with `OK` or `ERR <message>`.
+6. The broker reads the sandbox parent user namespace's
+   `/proc/self/{uid,gid}_map`, translates the requested host subordinate IDs
+   into parent-namespace IDs, verifies that every requested range is covered,
+   and writes the result to `/proc/<pid>/{uid,gid}_map` in one write. It never
+   writes `deny` to `setgroups`, so nested containers retain supplementary
+   group setup. Example translation for a user whose host range is
+   `100000:65536`:
+
+   ```text
+   requested uid: 0 1000 1, 1 100000 65536
+   written uid:   0 1000 1, 1 0 1000, 1001 1001 64536
+   ```
+
+   The broker runs only inside the outer sandbox user namespace, can map only
+   IDs already mapped into that namespace, and needs no host-root privileges.
+
+### Socket and process boundaries
+
+- The broker is a child of the entry helper inside the outer sandbox user
+  namespace. It shares the sandbox mount, PID, IPC, UTS, and cgroup namespaces
+  and sees the sandbox root filesystem, not the host filesystem.
+- `/run/nwrap/newuidmap.sock` lives on the sandbox `/run` tmpfs, not on the
+  host `/run`. Any sandbox process can connect, but it can only request ID
+  ranges already delegated to the invoking user's subordinate IDs.
+- The broker does not validate that the target PID belongs to the caller. This
+  matches the trust boundary: the broker is confined to the sandbox user
+  namespace, and the only processes it can affect are processes in that
+  sandbox that the payload could already inspect with its own privileges.
+- The shim has no capabilities; the broker has only the capabilities of
+  namespace root inside the outer sandbox namespace.
+- `nwrap` itself is not exposed to the payload; only the narrow helper and shim
+  binaries are mounted when `--containers` is active.
+
+## Isolation trade-offs
+
+`--containers` is deliberately opt-in because each addition expands the
+sandbox's attack surface:
+
+- `/sys/fs/cgroup` read-only exposes host cgroup metadata, but cannot write
+  cgroup controls.
+- `/dev/net/tun` is a real host device node, broadening the reachable kernel
+  surface (networking is already shared) and enabling nested container
+  networking. Omit it on hosts without TUN or use `--network=none`.
+- `/etc/subuid` and `/etc/subgid` expose only the invoking user's ranges, not
+  every account on the host.
+- `/dev/shm` is a private tmpfs and `/var/tmp` is a private directory on the
+  root tmpfs; neither exposes the host filesystem.
+- `/run/nwrap` contains the mounted helper/shim binaries, the shim symlinks, and
+  the socket. The socket is world-accessible inside the sandbox because the
+  payload user is not root; its authority is limited to the sandbox's delegated
+  ID ranges as described above.
+- `/etc/containers` is optional user configuration mounted from the host; it
+  exposes policy, registry, and storage defaults, not host container data.
