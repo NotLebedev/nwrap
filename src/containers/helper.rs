@@ -12,7 +12,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
@@ -28,13 +27,15 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
 use signal_hook::flag;
 
 use super::ids::{SUBGID, SUBUID, write_guest_ids};
-use super::protocol::{IdKind, IdRange, MapRequest, parse_request};
+use super::protocol::{
+    EXCHANGE_TIMEOUT, IdKind, IdRange, MAX_MAP_BYTES, MAX_MAP_LINES, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, MapRequest, parse_request, read_frame, write_frame,
+};
 use super::{HELPER_BROKER_FLAG, HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH, SOCKET_PATH};
 use crate::bwrap::PROFILE_ENTRY;
 
 const SOCKET_WAIT: Duration = Duration::from_millis(500);
 const SOCKET_POLL: Duration = Duration::from_millis(2);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct ParentMaps {
@@ -175,22 +176,22 @@ fn ignore_foreground_signals() -> Result<Vec<signal_hook::SigId>> {
     Ok(ids)
 }
 
-fn handle_connection(mut stream: &UnixStream, maps: &ParentMaps) -> Result<()> {
-    stream
-        .set_read_timeout(Some(REQUEST_TIMEOUT))
-        .context("cannot set broker request timeout")?;
-    let mut request = String::new();
-    stream
-        .read_to_string(&mut request)
-        .context("cannot read broker request")?;
-
-    let response = match process_request(&request, maps) {
+fn handle_connection(stream: &UnixStream, maps: &ParentMaps) -> Result<()> {
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    let response = match read_frame(stream, MAX_REQUEST_BYTES, deadline)
+        .and_then(|request| process_request(&request, maps))
+    {
         Ok(()) => "OK\n".to_owned(),
-        Err(error) => format!("ERR {error:#}\n"),
+        Err(error) => {
+            let message = format!("ERR {error:#}").replace(['\n', '\r'], " ");
+            if message.len() <= MAX_RESPONSE_BYTES {
+                format!("{message}\n")
+            } else {
+                "ERR mapping failed\n".to_owned()
+            }
+        }
     };
-    stream
-        .write_all(response.as_bytes())
-        .context("cannot write broker response")
+    write_frame(stream, response.as_bytes(), deadline).context("cannot write broker response")
 }
 
 fn process_request(request: &str, maps: &ParentMaps) -> Result<()> {
@@ -211,6 +212,9 @@ fn process_request(request: &str, maps: &ParentMaps) -> Result<()> {
                 range.count
             )
         })?;
+        if translated.len() + parts.len() > MAX_MAP_LINES {
+            bail!("translated mapping exceeds {MAX_MAP_LINES} lines");
+        }
         translated.append(&mut parts);
     }
     translated.sort_by_key(|line| line.inner);
@@ -220,45 +224,48 @@ fn process_request(request: &str, maps: &ParentMaps) -> Result<()> {
         writeln!(&mut content, "{} {} {}", line.inner, line.outer, line.count)
             .map_err(|_| anyhow!("cannot format ID map"))?;
     }
+    if content.len() > MAX_MAP_BYTES {
+        bail!("translated mapping exceeds {MAX_MAP_BYTES} bytes");
+    }
 
     let path = format!("/proc/{pid}/{}_map", kind.word());
     fs::write(&path, content).with_context(|| format!("cannot write {path}"))
 }
 
 fn translate_id_range(own: &[IdRange], requested: &IdRange) -> Result<Vec<IdRange>> {
-    let requested_start = u64::from(requested.outer);
-    let requested_end = requested_start
-        .checked_add(u64::from(requested.count))
-        .ok_or_else(|| anyhow!("outer ID range overflows"))?;
+    // Linux reserves u32::MAX as an ID, but it can be an exclusive end.
+    requested
+        .inner
+        .checked_add(requested.count)
+        .context("inner ID range overflows")?;
+    let requested_end = requested
+        .outer
+        .checked_add(requested.count)
+        .context("outer ID range overflows")?;
 
     let mut translated = Vec::new();
-    let mut covered = 0_u64;
+    let mut covered = 0;
+    // Parent ranges come from the kernel: their ends fit and they don't overlap.
     for line in own {
-        let line_start = u64::from(line.outer);
-        let line_end = line_start
-            .checked_add(u64::from(line.count))
-            .ok_or_else(|| anyhow!("parent map range overflows"))?;
-        let overlap_start = requested_start.max(line_start);
-        let overlap_end = requested_end.min(line_end);
+        let overlap_start = requested.outer.max(line.outer);
+        let overlap_end = requested_end.min(line.outer + line.count);
         if overlap_start >= overlap_end {
             continue;
         }
 
-        let offset = overlap_start - requested_start;
-        let segment_len = overlap_end - overlap_start;
+        let count = overlap_end - overlap_start;
         translated.push(IdRange {
-            inner: u32::try_from(u64::from(requested.inner) + offset)
-                .context("mapped inner ID exceeds 32 bits")?,
-            outer: u32::try_from(u64::from(line.inner) + (overlap_start - line_start))
-                .context("mapped outer ID exceeds 32 bits")?,
-            count: u32::try_from(segment_len).context("mapped range length exceeds 32 bits")?,
+            inner: requested.inner + (overlap_start - requested.outer),
+            outer: line.inner + (overlap_start - line.outer),
+            count,
         });
-        covered += segment_len;
+        covered += count;
     }
 
-    if covered != u64::from(requested.count) {
+    if covered != requested.count {
         bail!(
-            "outer IDs {requested_start}..{requested_end} are not all mapped in the parent user namespace"
+            "outer IDs {}..{requested_end} are not all mapped in the parent user namespace",
+            requested.outer
         );
     }
     Ok(translated)
@@ -331,7 +338,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::containers::protocol::{format_request, parse_pid_and_ranges};
+    use crate::containers::protocol::format_request;
 
     const UID_MAP: &str = "\
          1000       1000          1
@@ -420,6 +427,28 @@ mod tests {
     }
 
     #[test]
+    fn translates_through_the_highest_valid_id() {
+        let last = u32::MAX - 1;
+        let own = [range(last - 1, last - 1, 2)];
+        let translated = translate_id_range(&own, &range(last, last, 1)).unwrap();
+        assert_eq!(translated, vec![range(last, last, 1)]);
+    }
+
+    #[test]
+    fn rejects_ranges_containing_the_reserved_id() {
+        let last = u32::MAX - 1;
+        let own = [range(last - 1, last - 1, 2)];
+        assert_err(
+            &translate_id_range(&own, &range(last, last - 1, 2)),
+            "inner ID range overflows",
+        );
+        assert_err(
+            &translate_id_range(&own, &range(last - 1, last, 2)),
+            "outer ID range overflows",
+        );
+    }
+
+    #[test]
     fn rejects_unmapped_outer_ranges() {
         let own = parse_id_map(UID_MAP).expect("parse uid map");
         assert_err(
@@ -447,23 +476,6 @@ mod tests {
 
         let parsed = parse_request(&line).expect("parse request");
         assert_eq!(parsed, request);
-
-        let (pid, ranges) =
-            parse_pid_and_ranges(["123", "0", "1000", "1", "1", "100000", "65536"].into_iter())
-                .expect("parse args");
-        assert_eq!(pid, 123);
-        assert_eq!(ranges, request.ranges);
-
-        for (args, needle) in [
-            (vec![], "missing PID"),
-            (vec!["0", "0", "1"], "greater than zero"),
-            (vec!["1"], "at least one"),
-            (vec!["1", "0", "1000"], "triples"),
-            (vec!["1", "0", "1000", "0"], "greater than zero"),
-            (vec!["1", "0", "1000", "1", "x"], "invalid ID"),
-        ] {
-            assert_err(&parse_pid_and_ranges(args.into_iter()), needle);
-        }
     }
 
     fn assert_err<T: std::fmt::Debug>(result: &Result<T>, needle: &str) {

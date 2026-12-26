@@ -110,14 +110,11 @@ host nwrap
 4. The profile entry runs activation with all capabilities dropped, then drops
    to the invoking user's UID/GID with no capabilities and `no-new-privs`.
 5. When Podman (or another nested runtime) calls `newuidmap`/`newgidmap`, the
-   shim parses the standard arguments and sends one ASCII request over the
-   Unix socket:
-
-   ```text
-   <uid|gid> <pid> <inner> <host> <count> [<inner> <host> <count> ...]
-   ```
-
-   The broker replies with `OK` or `ERR <message>`.
+   shim parses the standard arguments and sends one newline-terminated JSON
+   request over the Unix socket. The broker replies with `OK` or `ERR <message>`,
+   also ending with a newline. It serves one request at a time. Requests are
+   limited to 32 KiB, replies to 2 KiB, and each side gives the request and reply
+   a shared five-second I/O deadline.
 6. The broker reads the sandbox parent user namespace's
    `/proc/self/{uid,gid}_map`, translates the requested host subordinate IDs
    into parent-namespace IDs, verifies that every requested range is covered,
