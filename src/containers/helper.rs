@@ -27,6 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
 use signal_hook::flag;
 
+use super::ids::{SUBGID, SUBUID, write_guest_ids};
 use super::protocol::{IdKind, IdRange, MapRequest, parse_request};
 use super::{HELPER_BROKER_FLAG, HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH, SOCKET_PATH};
 use crate::bwrap::PROFILE_ENTRY;
@@ -55,6 +56,10 @@ pub fn main() -> ExitCode {
 }
 
 fn run_entry(args: impl Iterator<Item = OsString>) -> ExitCode {
+    if let Err(error) = prepare_guest_ids() {
+        eprintln!("nwrap: cannot prepare nested user namespace IDs: {error:#}");
+        return ExitCode::FAILURE;
+    }
     if let Err(error) = setup_helper() {
         eprintln!("nwrap: nested user namespace helper unavailable: {error:#}");
     }
@@ -62,6 +67,25 @@ fn run_entry(args: impl Iterator<Item = OsString>) -> ExitCode {
     let error = Command::new(PROFILE_ENTRY).args(args).exec();
     eprintln!("error: cannot execute sandbox entry: {error}");
     ExitCode::from(1)
+}
+
+fn prepare_guest_ids() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let etc = fs::symlink_metadata("/etc").context("cannot check /etc")?;
+    let root = fs::metadata("/").context("cannot check sandbox root")?;
+    if !etc.is_dir() || etc.dev() != root.dev() {
+        bail!("/etc must be a directory on the sandbox root tmpfs");
+    }
+    let name = std::env::var("NWRAP_USER").context("missing NWRAP_USER")?;
+    let uid = std::env::var("NWRAP_UID")?
+        .parse()
+        .context("invalid NWRAP_UID")?;
+    let gid = std::env::var("NWRAP_GID")?
+        .parse()
+        .context("invalid NWRAP_GID")?;
+    write_guest_ids(SUBUID, &name, &read_id_map("/proc/self/uid_map")?, uid)?;
+    write_guest_ids(SUBGID, &name, &read_id_map("/proc/self/gid_map")?, gid)
 }
 
 fn setup_helper() -> Result<()> {

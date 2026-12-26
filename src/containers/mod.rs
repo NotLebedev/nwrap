@@ -12,8 +12,6 @@ pub mod shim;
 mod ids;
 mod protocol;
 
-pub use ids::{GuestIds, prepare_guest_ids};
-
 /// Path where the launcher mounts the privileged helper binary inside the sandbox.
 pub const HELPER_PATH: &str = "/run/nwrap/helper";
 /// First argument selecting entry-wrapper mode for `nwrap-helper`.

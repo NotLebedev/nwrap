@@ -20,7 +20,7 @@ nwrap --containers -- podman run --rm alpine id
 | shared-memory locks | fresh tmpfs `/dev/shm` mode `1777` |
 | rootless networking | host `/dev/net/tun` device bind when present |
 | temporary storage | writable `/var/tmp` mode `1777` |
-| subordinate IDs | filtered `/etc/subuid` and `/etc/subgid` containing only the invoking user's ranges |
+| subordinate IDs | `/etc/subuid` and `/etc/subgid` generated from the invoking user's mapped ranges |
 | ID mapping | `/run/nwrap/helper` broker, `/run/nwrap/shim`, and `newuidmap`/`newgidmap` symlinks |
 
 When container support is enabled, `PATH` becomes
@@ -44,10 +44,11 @@ programs.nwrap.mounts = [
 ```
 
 On non-NixOS hosts, mount `/etc/containers:/etc/containers:ro` instead. Without
-it Podman cannot find `policy.json` or registries. The host user's entries in
-`/etc/subuid` and `/etc/subgid` are still required for the outer sandbox
-(`nwrap` requires them even when container support is disabled); only the invoking user's
-ranges are copied into the sandbox's `/etc/subuid` and `/etc/subgid`.
+it Podman cannot find `policy.json` or registries. The outer sandbox still needs
+host subordinate-ID allocations even when container support is off. In container
+mode nwrap generates `/etc/subuid` and `/etc/subgid` from the actual outer maps,
+not from all the ranges configured on the host. Mount `/etc/containers` as shown
+above, not the whole of `/etc`, so nwrap can create the guest ID files.
 
 Podman storage lives under the disposable `$HOME` by default, so pulled images
 and containers disappear when `nwrap` exits. To keep them between runs, mount

@@ -13,7 +13,6 @@ use anyhow::{Context, Result, bail};
 
 use nwrap::bwrap::{self, Layout};
 use nwrap::config;
-use nwrap::containers;
 use nwrap::signal::IgnoreSigint;
 use nwrap::{cli, mount, userns};
 
@@ -81,21 +80,17 @@ fn run() -> Result<ExitCode> {
         .context("cannot create a temporary home directory")?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
-    let (guest_ids, _guest_ids_dir) = if config.containers {
-        let (dir, ids) = containers::prepare_guest_ids(&identity)?;
-        (Some(ids), Some(dir))
-    } else {
-        (None, None)
-    };
-
     let layout = Layout {
         sandbox_base,
         home: host_home,
         sandbox_home: sandbox_home.path().to_path_buf(),
         workspace: cwd,
         workspace_target,
-        guest_ids,
     };
+
+    if config.containers {
+        bwrap::validate_container_mounts(&config, &layout)?;
+    }
 
     let term = std::env::var_os("TERM");
     mount::prepare(
@@ -109,7 +104,7 @@ fn run() -> Result<ExitCode> {
     // The guard is dropped before `sandbox_home` is cleaned up, so a second
     // Ctrl-C during cleanup behaves normally again.
     let _sigint = interactive.then(IgnoreSigint::install).transpose()?;
-    bwrap::run(&layout, &identity, &argv)
+    bwrap::run(&layout, &identity, &argv, config.containers)
 }
 
 /// Fail early with exit status 2 when the host nix daemon socket is missing.

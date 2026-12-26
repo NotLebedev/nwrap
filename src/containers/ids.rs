@@ -1,146 +1,108 @@
-//! Per-guest subordinate ID files.
-//!
-//! The host's `/etc/subuid` and `/etc/subgid` list ranges for every account.
-//! The sandbox only needs the invoking user's ranges, so we generate minimal
-//! files and mount those instead of exposing the whole host account list.
+//! Guest subordinate IDs come from the mappings already authorized on the host.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-use anyhow::{Context, Result, anyhow, bail};
-use tempfile::TempDir;
+use anyhow::{Context, Result, bail};
 
-use crate::userns::Identity;
+use super::protocol::IdRange;
 
-/// Host paths of the generated guest `/etc/subuid` and `/etc/subgid` files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuestIds {
-    pub subuid: PathBuf,
-    pub subgid: PathBuf,
-}
+pub(super) const SUBUID: &str = "/etc/subuid";
+pub(super) const SUBGID: &str = "/etc/subgid";
 
-/// Read the invoking user's subordinate ID ranges and write filtered copies
-/// into a temporary directory that must outlive the sandbox launch.
-pub fn prepare_guest_ids(identity: &Identity) -> Result<(TempDir, GuestIds)> {
-    let dir = tempfile::Builder::new()
-        .prefix("nwrap-subids.")
-        .tempdir()
-        .context("cannot create subordinate ID directory")?;
-    let subuid_path = dir.path().join("subuid");
-    let subgid_path = dir.path().join("subgid");
-    write_filtered("/etc/subuid", &subuid_path, identity)
-        .context("cannot prepare guest /etc/subuid")?;
-    write_filtered("/etc/subgid", &subgid_path, identity)
-        .context("cannot prepare guest /etc/subgid")?;
-    Ok((
-        dir,
-        GuestIds {
-            subuid: subuid_path,
-            subgid: subgid_path,
-        },
-    ))
-}
-
-fn write_filtered(source: &str, destination: &Path, identity: &Identity) -> Result<()> {
-    let text = match fs::read_to_string(source) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("cannot read {source}")),
+/// Keep the singleton self-map usable, but don't advertise it as subordinate.
+/// Merge contiguous host IDs: util-linux can split the corresponding guest IDs
+/// around the self-map.
+fn guest_subids(name: &str, map: &[IdRange], self_id: u32) -> Result<String> {
+    let self_map = IdRange {
+        inner: self_id,
+        outer: self_id,
+        count: 1,
     };
-    let filtered = filter_subids(&text, identity)
-        .with_context(|| format!("invalid subordinate ID file {source}"))?;
-    fs::write(destination, filtered)
-        .with_context(|| format!("cannot write {}", destination.display()))
-}
-
-fn filter_subids(text: &str, identity: &Identity) -> Result<String> {
-    let numeric_owner = identity.uid.to_string();
+    if !map.contains(&self_map) {
+        bail!("outer namespace is missing the invoking user's self-map for ID {self_id}");
+    }
+    let mut ranges: Vec<_> = map.iter().filter(|range| **range != self_map).collect();
+    ranges.sort_unstable_by_key(|range| range.outer);
     let mut output = String::new();
-    for (index, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
+    let mut ranges = ranges.into_iter().peekable();
+    while let Some(range) = ranges.next() {
+        // Each kernel range has an exclusive end that fits in u32.
+        let start = range.outer;
+        let mut end = start + range.count;
+        while let Some(next) = ranges.next_if(|next| next.outer == end) {
+            end = next.outer + next.count;
         }
-
-        let mut fields = line.split(':');
-        let owner = fields.next().unwrap_or("").trim();
-        if owner != identity.name && owner != numeric_owner {
-            continue;
-        }
-
-        let line_number = index + 1;
-        let Some(start) = fields.next() else {
-            bail!("line {line_number}: missing start ID");
-        };
-        let Some(count) = fields.next() else {
-            bail!("line {line_number}: missing count");
-        };
-        if fields.next().is_some() {
-            bail!("line {line_number}: too many fields");
-        }
-        let start = start
-            .trim()
-            .parse::<u32>()
-            .with_context(|| format!("line {line_number}: invalid start ID `{start}`"))?;
-        let count = count
-            .trim()
-            .parse::<u32>()
-            .with_context(|| format!("line {line_number}: invalid count `{count}`"))?;
-        if count == 0 {
-            bail!("line {line_number}: count must be greater than zero");
-        }
-        writeln!(&mut output, "{}:{start}:{count}", identity.name)
-            .map_err(|error| anyhow!("cannot format subordinate ID entry: {error}"))?;
+        writeln!(output, "{name}:{start}:{}", end - start)?;
+    }
+    if output.is_empty() {
+        bail!("outer namespace has no usable subordinate IDs for {name}");
     }
     Ok(output)
 }
 
+pub(super) fn write_guest_ids(path: &str, name: &str, map: &[IdRange], self_id: u32) -> Result<()> {
+    let data =
+        guest_subids(name, map, self_id).with_context(|| format!("cannot prepare {path}"))?;
+    // These paths are on the sandbox's private /etc. Never overwrite an existing
+    // file or follow a symlink.
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o444)
+        .open(path)
+        .with_context(|| format!("cannot create {path}"))?;
+    // Make the generated IDs readable under a restrictive caller umask too.
+    file.set_permissions(Permissions::from_mode(0o444))
+        .with_context(|| format!("cannot set permissions on {path}"))?;
+    file.write_all(data.as_bytes())
+        .with_context(|| format!("cannot write {path}"))
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::expect_used, clippy::unwrap_used)]
-
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn identity() -> Identity {
-        Identity {
-            uid: 1000,
-            gid: 100,
-            name: "alice".to_owned(),
+    const fn range(inner: u32, outer: u32, count: u32) -> IdRange {
+        IdRange {
+            inner,
+            outer,
+            count,
         }
     }
 
-    #[test]
-    fn keeps_only_the_invoking_users_ranges() {
-        let text = "\
-# comment
-bob:200000:65536
-alice:100000:65536 # inline comment
-1000:150000:100
-alice:300000:5
+    const SELF: IdRange = range(1000, 1000, 1);
 
-";
+    #[test]
+    fn advertises_only_mapped_subordinate_ids_and_rejoins_split_ranges() {
+        let map = [
+            SELF,
+            range(1001, 101_000, 64536),
+            range(0, 100_000, 1000),
+            range(65537, 200_000, 8),
+        ];
         assert_eq!(
-            filter_subids(text, &identity()).expect("filter"),
-            "alice:100000:65536\nalice:150000:100\nalice:300000:5\n"
+            guest_subids("alice", &map, 1000).unwrap(),
+            "alice:100000:65536\nalice:200000:8\n"
         );
     }
 
     #[test]
-    fn rejects_malformed_matching_entries() {
-        for (text, needle) in [
-            ("alice:100000\n", "missing count"),
-            ("alice:100000:65536:extra\n", "too many fields"),
-            ("alice:nope:65536\n", "invalid start ID"),
-            ("alice:100000:nope\n", "invalid count"),
-            ("alice:100000:0\n", "greater than zero"),
-        ] {
-            let error = filter_subids(text, &identity()).expect_err("malformed line");
-            assert!(
-                format!("{error:#}").contains(needle),
-                "{needle:?} not in {error:#}"
-            );
-        }
+    fn merges_ranges_through_the_highest_valid_id() {
+        let last = u32::MAX - 1;
+        let map = [SELF, range(1, last - 1, 1), range(2, last, 1)];
+        assert_eq!(
+            guest_subids("alice", &map, 1000).unwrap(),
+            "alice:4294967293:2\n"
+        );
+    }
+
+    #[test]
+    fn requires_both_self_map_and_subordinate_ids() {
+        assert!(guest_subids("alice", &[], 1000).is_err());
+        assert!(guest_subids("alice", &[SELF], 1000).is_err());
     }
 }

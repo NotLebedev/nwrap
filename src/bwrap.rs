@@ -7,7 +7,7 @@
 //! UID/GID for bind-mounted files and the unprivileged payload.
 
 use crate::config::Config;
-use crate::containers::{GuestIds, HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH};
+use crate::containers::{HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH};
 use crate::mount::Mode;
 use crate::userns::Identity;
 use anyhow::{Context, Result};
@@ -58,8 +58,6 @@ pub struct Layout {
     /// Sandbox path for `workspace`: the same host path when strictly below
     /// `home`, otherwise `/workspace`.
     pub workspace_target: PathBuf,
-    /// Filtered subordinate-ID files, present only with `--containers`.
-    pub guest_ids: Option<GuestIds>,
 }
 
 /// Choose where the working directory is mounted. A directory strictly below
@@ -71,6 +69,36 @@ pub fn workspace_target(workspace: &Path, home: &Path) -> PathBuf {
         Ok(relative) if !relative.as_os_str().is_empty() => workspace.to_path_buf(),
         _ => PathBuf::from(WORKSPACE),
     }
+}
+
+/// Container setup writes generated files on the private root and relies on
+/// its own procfs and control directory after Bubblewrap installs the mounts.
+pub fn validate_container_mounts(config: &Config, layout: &Layout) -> Result<()> {
+    let targets = [&layout.home, &layout.workspace_target]
+        .into_iter()
+        .chain(config.mounts.iter().map(|mount| &mount.container));
+    for target in targets {
+        if target
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            anyhow::bail!(
+                "container mount destination {} may not contain `..`",
+                target.display()
+            );
+        }
+        for reserved in ["/etc/subuid", "/etc/subgid", "/proc", "/run/nwrap"] {
+            let reserved = Path::new(reserved);
+            if target.starts_with(reserved) || reserved.starts_with(target) {
+                anyhow::bail!(
+                    "container mount destination {} overlaps reserved path {}",
+                    target.display(),
+                    reserved.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Argv(Vec<OsString>);
@@ -136,7 +164,7 @@ pub fn run_argv(
     interactive: bool,
     term: Option<&OsStr>,
 ) -> Vec<OsString> {
-    let containers = layout.guest_ids.is_some();
+    let containers = config.containers;
     let mut argv = Argv::new();
     push_root_layout(&mut argv, containers);
 
@@ -223,7 +251,7 @@ fn push_mounts(
     argv.triple("--ro-bind", &layout.sandbox_base, PROFILE);
     mounted.push(PathBuf::from(PROFILE));
 
-    if let Some(guest_ids) = &layout.guest_ids {
+    if config.containers {
         // The mapping helper and newuidmap/newgidmap shims are separate
         // binaries passed on inherited fds by `run`.
         argv.push("--perms");
@@ -233,8 +261,6 @@ fn push_mounts(
         argv.push("0555");
         argv.triple("--ro-bind-data", "4", SHIM_PATH);
 
-        argv.triple("--ro-bind", &guest_ids.subuid, "/etc/subuid");
-        argv.triple("--ro-bind", &guest_ids.subgid, "/etc/subgid");
         argv.triple("--ro-bind-try", "/sys/fs/cgroup", "/sys/fs/cgroup");
         argv.triple("--dev-bind-try", "/dev/net/tun", "/dev/net/tun");
     }
@@ -314,10 +340,14 @@ fn user_namespace_args(ids: &Identity) -> [String; 6] {
     ]
 }
 
-pub fn run(layout: &Layout, ids: &Identity, argv: &[OsString]) -> Result<ExitCode> {
+pub fn run(
+    layout: &Layout,
+    ids: &Identity,
+    argv: &[OsString],
+    containers: bool,
+) -> Result<ExitCode> {
     let profile_unshare = layout.sandbox_base.join("bin/unshare");
     let profile_bwrap = layout.sandbox_base.join("bin/bwrap");
-    let containers = layout.guest_ids.is_some();
     let mut command = if containers {
         let exe = std::env::current_exe().context("cannot locate the nwrap executable")?;
         let helper = exe.with_file_name("nwrap-helper");
@@ -377,17 +407,23 @@ mod tests {
             sandbox_home: PathBuf::from("/tmp/home.abc"),
             workspace: PathBuf::from("/work/project"),
             workspace_target: PathBuf::from("/workspace"),
-            guest_ids: None,
         }
     }
 
-    fn container_layout() -> Layout {
-        Layout {
-            guest_ids: Some(GuestIds {
-                subuid: PathBuf::from("/tmp/nwrap-subids.abc/subuid"),
-                subgid: PathBuf::from("/tmp/nwrap-subids.abc/subgid"),
-            }),
-            ..layout()
+    #[test]
+    fn container_mounts_keep_setup_paths_private() {
+        let layout = layout();
+        let mut config = plan(&["true"]);
+        for (target, allowed) in [
+            ("/etc/containers", true),
+            ("/etc", false),
+            ("/etc/subuid", false),
+            ("/proc", false),
+            ("/run", false),
+            ("/run/nwrap/bin", false),
+        ] {
+            config.mounts[0].container = PathBuf::from(target);
+            assert_eq!(validate_container_mounts(&config, &layout).is_ok(), allowed);
         }
     }
 
@@ -570,10 +606,10 @@ mod tests {
     }
 
     #[test]
-    fn container_mode_adds_helper_mounts_and_subids() {
+    fn container_mode_adds_helper_and_runtime_mounts() {
         let mut config = plan(&["true"]);
         config.containers = true;
-        let owned = run_argv(&config, &container_layout(), &IDS, false, None);
+        let owned = run_argv(&config, &layout(), &IDS, false, None);
         let argv = argv_strs(&owned);
 
         assert!(has_windows(
@@ -599,14 +635,6 @@ mod tests {
         assert!(has_windows(
             &argv,
             &["--ro-bind-try", "/sys/fs/cgroup", "/sys/fs/cgroup"]
-        ));
-        assert!(has_windows(
-            &argv,
-            &["--ro-bind", "/tmp/nwrap-subids.abc/subuid", "/etc/subuid"]
-        ));
-        assert!(has_windows(
-            &argv,
-            &["--ro-bind", "/tmp/nwrap-subids.abc/subgid", "/etc/subgid"]
         ));
         assert!(has_windows(
             &argv,

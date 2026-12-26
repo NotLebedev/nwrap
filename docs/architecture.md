@@ -50,6 +50,7 @@ for shebang compatibility.
 4. With container support enabled, the launcher opens the sibling binaries
    `/run/nwrap/helper` and `/run/nwrap/shim`. `bwrap` then executes
    `/run/nwrap/helper --entry <payload>`. While still outer root, the helper:
+   - writes the guest subordinate-ID files from the actual outer maps;
    - creates `/run/nwrap/bin/newuidmap` and `/run/nwrap/bin/newgidmap` symlinks
      to `/run/nwrap/shim`;
    - starts `/run/nwrap/helper --broker` in the background. The broker reads the
@@ -61,7 +62,7 @@ for shebang compatibility.
      the broker, then execs `/run/nwrap/profile/entry` with the payload
      arguments.
    Without container support, `bwrap` execs `/run/nwrap/profile/entry` directly;
-   the helper, shim, socket, filtered subuid files, and container mounts are
+   the helper, shim, socket, guest subid files, and container mounts are
    absent. See [containers.md](containers.md) for the full container-support
    architecture and isolation trade-offs.
 5. `/run/nwrap/profile/entry` starts as container root:
