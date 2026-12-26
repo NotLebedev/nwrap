@@ -42,6 +42,15 @@ struct ParentMaps {
     gid: Vec<IdRange>,
 }
 
+impl ParentMaps {
+    fn read() -> Result<Self> {
+        Ok(Self {
+            uid: read_delegatable_map("/proc/self/uid_map")?,
+            gid: read_delegatable_map("/proc/self/gid_map")?,
+        })
+    }
+}
+
 pub fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let _program = args.next();
@@ -84,8 +93,9 @@ fn prepare_guest_ids() -> Result<()> {
     let gid = std::env::var("NWRAP_GID")?
         .parse()
         .context("invalid NWRAP_GID")?;
-    write_guest_ids(SUBUID, &name, &read_id_map("/proc/self/uid_map")?, uid)?;
-    write_guest_ids(SUBGID, &name, &read_id_map("/proc/self/gid_map")?, gid)
+    let maps = ParentMaps::read()?;
+    write_guest_ids(SUBUID, &name, &maps.uid, uid)?;
+    write_guest_ids(SUBGID, &name, &maps.gid, gid)
 }
 
 fn setup_helper() -> Result<()> {
@@ -134,10 +144,7 @@ fn run_broker() -> ExitCode {
 }
 
 fn broker() -> Result<()> {
-    let maps = ParentMaps {
-        uid: read_id_map("/proc/self/uid_map")?,
-        gid: read_id_map("/proc/self/gid_map")?,
-    };
+    let maps = ParentMaps::read()?;
     let _signals = ignore_foreground_signals()?;
 
     let listener =
@@ -257,9 +264,28 @@ fn translate_id_range(own: &[IdRange], requested: &IdRange) -> Result<Vec<IdRang
     Ok(translated)
 }
 
-fn read_id_map(path: &str) -> Result<Vec<IdRange>> {
+fn read_delegatable_map(path: &str) -> Result<Vec<IdRange>> {
     let text = fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
-    parse_id_map(&text).with_context(|| format!("invalid ID map in {path}"))
+    let mut map = parse_id_map(&text).with_context(|| format!("invalid ID map in {path}"))?;
+    reserve_setup_id(&mut map);
+    Ok(map)
+}
+
+/// Outer namespace zero owns the helper's files. Keep it out of both the
+/// guest subid files and the ranges that the broker accepts.
+fn reserve_setup_id(map: &mut Vec<IdRange>) {
+    map.retain_mut(|range| {
+        if range.inner != 0 {
+            return true;
+        }
+        if range.count == 1 {
+            return false;
+        }
+        range.inner = 1;
+        range.outer += 1;
+        range.count -= 1;
+        true
+    });
 }
 
 fn parse_id_map(text: &str) -> Result<Vec<IdRange>> {
@@ -348,6 +374,28 @@ mod tests {
         assert!(parse_id_map("1 2\n").is_err());
         assert!(parse_id_map("1 2 3 4\n").is_err());
         assert!(parse_id_map("1 2 0\n").is_err());
+    }
+
+    #[test]
+    fn reserves_setup_id_without_touching_the_self_map() {
+        let mut map = parse_id_map(UID_MAP).unwrap();
+        reserve_setup_id(&mut map);
+        assert_eq!(
+            map,
+            vec![
+                range(1000, 1000, 1),
+                range(1, 100_001, 999),
+                range(1001, 101_000, 64536)
+            ]
+        );
+        assert_err(
+            &translate_id_range(&map, &range(1, 100_000, 2)),
+            "not all mapped",
+        );
+
+        let mut map = vec![range(0, 100_000, 1), range(1000, 1000, 1)];
+        reserve_setup_id(&mut map);
+        assert_eq!(map, vec![range(1000, 1000, 1)]);
     }
 
     #[test]

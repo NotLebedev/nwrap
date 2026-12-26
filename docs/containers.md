@@ -50,6 +50,12 @@ mode nwrap generates `/etc/subuid` and `/etc/subgid` from the actual outer maps,
 not from all the ranges configured on the host. Mount `/etc/containers` as shown
 above, not the whole of `/etc`, so nwrap can create the guest ID files.
 
+The first mapped subordinate UID and GID back nwrap's setup identity and are
+not available to nested containers. For example, a mapped block of 65,536
+subordinate IDs leaves 65,535 for nested use, plus the invoking user's own
+mapping. Workloads that need the full previous range may need a larger
+allocation; changing the ranges can also affect persistent container storage.
+
 Podman storage lives under the disposable `$HOME` by default, so pulled images
 and containers disappear when `nwrap` exits. To keep them between runs, mount
 host directories at the same paths (create them on the host first):
@@ -121,12 +127,13 @@ host nwrap
    `100000:65536`:
 
    ```text
-   requested uid: 0 1000 1, 1 100000 65536
-   written uid:   0 1000 1, 1 0 1000, 1001 1001 64536
+   requested uid: 0 1000 1, 1 100001 65535
+   written uid:   0 1000 1, 1 1 999, 1000 1001 64536
    ```
 
-   The broker runs only inside the outer sandbox user namespace, can map only
-   IDs already mapped into that namespace, and needs no host-root privileges.
+   The broker runs only inside the outer sandbox user namespace and needs no
+   host-root privileges. UID/GID 0 in that namespace are reserved for nwrap
+   setup and are never advertised or delegated.
 
 ### Socket and process boundaries
 
@@ -134,12 +141,11 @@ host nwrap
   namespace. It shares the sandbox mount, PID, IPC, UTS, and cgroup namespaces
   and sees the sandbox root filesystem, not the host filesystem.
 - `/run/nwrap/newuidmap.sock` lives on the sandbox `/run` tmpfs, not on the
-  host `/run`. Any sandbox process can connect, but it can only request ID
-  ranges already delegated to the invoking user's subordinate IDs.
-- The broker does not validate that the target PID belongs to the caller. This
-  matches the trust boundary: the broker is confined to the sandbox user
-  namespace, and the only processes it can affect are processes in that
-  sandbox that the payload could already inspect with its own privileges.
+  host `/run`. The broker allows the invoking user's self-map and the usable
+  subordinate ranges, excluding the setup identity.
+- Programs within one nwrap run share the broker. It does not check that the
+  target PID belongs to the caller; nwrap does not isolate those programs from
+  one another.
 - The shim has no capabilities; the broker has only the capabilities of
   namespace root inside the outer sandbox namespace.
 - `nwrap` itself is not exposed to the payload; only the narrow helper and shim

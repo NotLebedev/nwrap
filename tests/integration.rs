@@ -183,18 +183,6 @@ fn runtime_mounts_and_nested_user_namespaces_work() {
     let Some(run) = SandboxRun::start() else {
         return;
     };
-    let (Some((uid_start, uid_count)), Some((gid_start, gid_count))) =
-        (subid_range("/etc/subuid"), subid_range("/etc/subgid"))
-    else {
-        eprintln!("SKIP: cannot find subordinate ID ranges");
-        return;
-    };
-    if uid_count < 2 || gid_count < 2 {
-        eprintln!("SKIP: subordinate ID ranges need at least two IDs");
-        return;
-    }
-    let uid_next = uid_start.checked_add(1).expect("subuid start");
-    let gid_next = gid_start.checked_add(1).expect("subgid start");
     let tun_check = if Path::new("/dev/net/tun").exists() {
         "test -c /dev/net/tun; "
     } else {
@@ -217,15 +205,16 @@ fn runtime_mounts_and_nested_user_namespaces_work() {
             "test \"$(cut -d: -f1 /etc/subuid | sort -u)\" = \"$(id -un)\"; ",
             "test \"$(cut -d: -f1 /etc/subgid | sort -u)\" = \"$(id -un)\"; ",
             "{}",
-            "unshare --user --map-users=0:{}:1 --map-users=1:{}:1 ",
-            "--map-groups=0:{}:1 --map-groups=1:{}:1 -- ",
-            "sh -c 'cat /proc/self/uid_map; cat /proc/self/gid_map' > /tmp/nested-maps; ",
-            "test \"$(grep -Ec '^[[:space:]]*[01][[:space:]]+[01][[:space:]]+1$' ",
-            "/tmp/nested-maps)\" = 4; ",
-            "grep -Eq '^[[:space:]]*0[[:space:]]+0[[:space:]]+1$' /tmp/nested-maps; ",
-            "grep -Eq '^[[:space:]]*1[[:space:]]+1[[:space:]]+1$' /tmp/nested-maps",
+            "uid_start=$(cut -d: -f2 /etc/subuid | head -n1); ",
+            "gid_start=$(cut -d: -f2 /etc/subgid | head -n1); ",
+            "unshare --user --map-users=0:$(id -u):1 --map-users=1:$uid_start:1 ",
+            "--map-groups=0:$(id -g):1 --map-groups=1:$gid_start:1 -- ",
+            "sh -ec 'test \"$(id -u)\" = 0; test \"$(id -g)\" = 0; ",
+            "cat /proc/self/uid_map /proc/self/gid_map' > /tmp/nested-maps; ",
+            "test \"$(grep -Ec '^[[:space:]]*1[[:space:]]+[1-9][0-9]*[[:space:]]+1$' ",
+            "/tmp/nested-maps)\" = 2"
         ),
-        tun_check, uid_start, uid_next, gid_start, gid_next,
+        tun_check,
     );
     let out = run.nwrap(&["--containers", "--", "sh", "-c", &probe]);
     assert_exit(&out, 0);
@@ -252,22 +241,6 @@ fn default_mode_excludes_container_support() {
     );
     let out = run.sh(probe);
     assert_exit(&out, 0);
-}
-
-/// Parse the first subordinate-ID range for the invoking user in `path`.
-fn subid_range(path: &str) -> Option<(u32, u32)> {
-    let name = host_username();
-    let contents = fs::read_to_string(path).ok()?;
-    for line in contents.lines() {
-        let mut fields = line.split(':');
-        if fields.next() != Some(name.as_str()) {
-            continue;
-        }
-        let start = fields.next()?.trim().parse::<u32>().ok()?;
-        let count = fields.next()?.trim().parse::<u32>().ok()?;
-        return Some((start, count));
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
