@@ -102,11 +102,12 @@ host nwrap
 2. `bwrap` mounts the helper and shim read-only from those file descriptors at
    `/run/nwrap/helper` and `/run/nwrap/shim`. The entry helper runs as root in
    the outer sandbox user namespace (host subordinate UID/GID, not host root).
-3. The helper creates `/run/nwrap/bin/newuidmap` and
-   `/run/nwrap/bin/newgidmap` symlinks to `/run/nwrap/shim`, starts
-   `/run/nwrap/helper --broker` in the background, waits for the socket
-   `/run/nwrap/newuidmap.sock` mode `0666`, and then `exec`s the normal
-   `/run/nwrap/profile/entry` with the payload arguments.
+3. The helper creates the guest subid files and the `newuidmap` and `newgidmap`
+   symlinks, then starts `/run/nwrap/helper --broker` in a separate process group.
+   The broker confirms readiness on a private channel after opening the public
+   socket and setting its mode to `0666`. Only then does the helper exec
+   `/run/nwrap/profile/entry`. If setup fails or readiness takes more than five
+   seconds, nwrap reports the error and does not run the payload.
 4. The profile entry runs activation with all capabilities dropped, then drops
    to the invoking user's UID/GID with no capabilities and `no-new-privs`.
 5. When Podman (or another nested runtime) calls `newuidmap`/`newgidmap`, the

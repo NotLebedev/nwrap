@@ -58,9 +58,10 @@ for shebang compatibility.
      `/run/nwrap/newuidmap.sock` mode `0666`, and serves mapping requests from
      the shim, translating host subordinate IDs into parent sandbox namespace
      IDs and writing `/proc/<pid>/{uid,gid}_map` (never denying `setgroups`);
-   - ignores foreground terminal signals so Ctrl-C in the payload does not kill
-     the broker, then execs `/run/nwrap/profile/entry` with the payload
-     arguments.
+   - waits for the broker to confirm readiness on a private channel. The broker
+     runs in its own process group so Ctrl-C in the payload does not kill it.
+     If setup fails, nwrap reports the error and does not start the payload;
+     otherwise the helper execs `/run/nwrap/profile/entry`.
    Without container support, `bwrap` execs `/run/nwrap/profile/entry` directly;
    the helper, shim, socket, guest subid files, and container mounts are
    absent. See [containers.md](containers.md) for the full container-support

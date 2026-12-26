@@ -9,22 +9,19 @@
 //! The broker only runs inside the sandbox's outer user namespace (mapped to
 //! the invoking user's host subordinate UID), never in the host namespace.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::thread;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
-use signal_hook::flag;
 
 use super::ids::{SUBGID, SUBUID, write_guest_ids};
 use super::protocol::{
@@ -34,8 +31,7 @@ use super::protocol::{
 use super::{HELPER_BROKER_FLAG, HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH, SOCKET_PATH};
 use crate::bwrap::PROFILE_ENTRY;
 
-const SOCKET_WAIT: Duration = Duration::from_millis(500);
-const SOCKET_POLL: Duration = Duration::from_millis(2);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct ParentMaps {
@@ -55,9 +51,15 @@ impl ParentMaps {
 pub fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let _program = args.next();
-    match args.next().as_deref().and_then(OsStr::to_str) {
+    match args.next().as_deref() {
         Some(value) if value == HELPER_ENTRY_FLAG => run_entry(args),
-        Some(value) if value == HELPER_BROKER_FLAG => run_broker(),
+        Some(value) if value == HELPER_BROKER_FLAG => {
+            if args.next().is_some() {
+                eprintln!("nwrap-helper: `{HELPER_BROKER_FLAG}` takes no arguments");
+                return ExitCode::FAILURE;
+            }
+            run_broker()
+        }
         _ => {
             eprintln!("nwrap-helper: expected `{HELPER_ENTRY_FLAG}` or `{HELPER_BROKER_FLAG}`");
             ExitCode::from(1)
@@ -66,17 +68,18 @@ pub fn main() -> ExitCode {
 }
 
 fn run_entry(args: impl Iterator<Item = OsString>) -> ExitCode {
-    if let Err(error) = prepare_guest_ids() {
-        eprintln!("nwrap: cannot prepare nested user namespace IDs: {error:#}");
-        return ExitCode::FAILURE;
-    }
-    if let Err(error) = setup_helper() {
-        eprintln!("nwrap: nested user namespace helper unavailable: {error:#}");
-    }
+    let mut broker = match setup_helper() {
+        Ok(broker) => broker,
+        Err(error) => {
+            eprintln!("nwrap: cannot enable nested user namespace support: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let error = Command::new(PROFILE_ENTRY).args(args).exec();
+    stop_broker(&mut broker);
     eprintln!("error: cannot execute sandbox entry: {error}");
-    ExitCode::from(1)
+    ExitCode::FAILURE
 }
 
 fn prepare_guest_ids() -> Result<()> {
@@ -99,39 +102,47 @@ fn prepare_guest_ids() -> Result<()> {
     write_guest_ids(SUBGID, &name, &maps.gid, gid)
 }
 
-fn setup_helper() -> Result<()> {
+fn setup_helper() -> Result<Child> {
+    prepare_guest_ids().context("cannot prepare guest subordinate IDs")?;
     for name in ["newuidmap", "newgidmap"] {
         let link = Path::new(SHIM_DIR).join(name);
         symlink(SHIM_PATH, &link)
             .with_context(|| format!("cannot create helper shim {}", link.display()))?;
     }
 
-    let mut child = Command::new(HELPER_PATH)
-        .arg(HELPER_BROKER_FLAG)
+    start_broker(Command::new(HELPER_PATH).arg(HELPER_BROKER_FLAG))
+}
+
+fn start_broker(command: &mut Command) -> Result<Child> {
+    // Only the entry helper and broker hold these endpoints. A connection to
+    // the public socket does not prove that setup and permissions are ready.
+    let (parent, child) = UnixStream::pair().context("cannot create broker readiness channel")?;
+    let mut child = command
+        // The broker should not receive job-control signals sent to the payload.
+        .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(child)))
         .spawn()
         .context("cannot start nested user namespace broker")?;
+    // Drop the parent's copy held by Command, so an early child exit gives EOF.
+    command.stdout(Stdio::null());
 
-    let deadline = Instant::now() + SOCKET_WAIT;
-    loop {
-        if UnixStream::connect(SOCKET_PATH).is_ok() {
-            return Ok(());
+    let ready = read_frame(&parent, 2, Instant::now() + STARTUP_TIMEOUT).and_then(|line| {
+        if line != "OK" {
+            bail!("unexpected broker readiness message");
         }
-        if let Some(status) = child
-            .try_wait()
-            .context("cannot check nested user namespace broker status")?
-        {
-            bail!("broker exited before becoming ready ({status})");
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("timed out waiting for {SOCKET_PATH}");
-        }
-        thread::sleep(SOCKET_POLL);
+        Ok(())
+    });
+    if let Err(error) = ready {
+        stop_broker(&mut child);
+        return Err(error).context("mapping broker did not become ready");
     }
+    Ok(child)
+}
+
+fn stop_broker(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn run_broker() -> ExitCode {
@@ -146,12 +157,18 @@ fn run_broker() -> ExitCode {
 
 fn broker() -> Result<()> {
     let maps = ParentMaps::read()?;
-    let _signals = ignore_foreground_signals()?;
 
     let listener =
         UnixListener::bind(SOCKET_PATH).with_context(|| format!("cannot bind {SOCKET_PATH}"))?;
     fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))
         .with_context(|| format!("cannot set permissions on {SOCKET_PATH}"))?;
+    {
+        let mut ready = io::stdout().lock();
+        ready
+            .write_all(b"OK\n")
+            .context("cannot signal broker readiness")?;
+        ready.flush().context("cannot flush broker readiness")?;
+    }
 
     loop {
         match listener.accept() {
@@ -162,18 +179,6 @@ fn broker() -> Result<()> {
             Err(error) => return Err(error).context("nested namespace broker listener failed"),
         }
     }
-}
-
-fn ignore_foreground_signals() -> Result<Vec<signal_hook::SigId>> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let mut ids = Vec::new();
-    for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP] {
-        ids.push(
-            flag::register(signal, Arc::clone(&flag))
-                .with_context(|| format!("cannot ignore signal {signal} in broker"))?,
-        );
-    }
-    Ok(ids)
 }
 
 fn handle_connection(stream: &UnixStream, maps: &ParentMaps) -> Result<()> {
@@ -357,6 +362,18 @@ mod tests {
             outer,
             count,
         }
+    }
+
+    #[test]
+    fn broker_that_exits_before_readiness_is_a_startup_error() {
+        let exe = std::env::current_exe().unwrap();
+        let result = start_broker(
+            Command::new(exe)
+                .arg("--nwrap-test-early-exit")
+                .stderr(Stdio::null()),
+        );
+        assert_err(&result, "mapping broker did not become ready");
+        assert_err(&result, "connection closed");
     }
 
     #[test]
