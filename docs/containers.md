@@ -68,16 +68,44 @@ subordinate IDs leaves 65,535 for nested use, plus the invoking user's own
 mapping. Workloads that need the full previous range may need a larger
 allocation; changing the ranges can also affect persistent container storage.
 
-Podman storage lives under the disposable `$HOME` by default, so pulled images
-and containers disappear when `nwrap` exits. To keep them between runs, mount
-host directories at the same paths (create them on the host first):
+### Keep images between runs
+
+By default, rootless Podman uses `~/.local/share/containers/storage` inside
+nwrap's disposable home. If you want images to persist, give nwrap its own
+writable store. Create `~/.local/share/nwrap/podman-storage` on the host first:
 
 ```nix
-programs.nwrap.mounts = [
-  "${config.home.homeDirectory}/.local/share/containers"
-  "${config.home.homeDirectory}/.config/containers"
+programs.nwrap.mounts = let
+  home = config.home.homeDirectory;
+in [
+  "${home}/.local/share/nwrap/podman-storage:${home}/.local/share/containers/storage:rw"
 ];
 ```
+
+This keeps the sandbox's store separate from your regular Podman store. Runs
+that mount the same directory still share its contents. If you use a custom
+Podman storage path, adjust the mount target to match.
+
+**Don't mount your regular `~/.local/share/containers` just to reuse the cache.**
+[Podman's store](https://docs.podman.io/en/stable/markdown/podman.1.html) holds
+more than downloaded images. It can also contain private images, stopped
+containers, and named volumes. For example, a local Postgres database may live
+in a named volume there. Sharing the store can let the agent read that data,
+change it, or delete it. Changes can affect anything else using that same store,
+including Podman on the host. Other Linux accounts normally have separate
+rootless stores; they aren't affected unless they share the mounted storage.
+
+### Share settings only if needed
+
+You don't need to mount `~/.config/containers` to keep images. Use
+`containersConfig` for sandbox-specific settings. If you do want to reuse a
+host setting, mount only the file you need, such as `registries.conf`, with
+`:ro`. This stops the sandbox from editing the host file, not reading it.
+Avoid mounting the whole directory: it can contain a persistent
+[`auth.json`](https://github.com/containers/image/blob/main/docs/containers-auth.json.5.md)
+with registry credentials, which would still be readable on a read-only mount.
+
+### Networking
 
 Container networking uses `/dev/net/tun` when present. If the host has no TUN
 device, rootless networking is unavailable; use `--network=none` or provide an
