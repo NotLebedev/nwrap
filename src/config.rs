@@ -22,6 +22,8 @@ struct RawConfig {
     #[serde(default)]
     mounts: Vec<String>,
     #[serde(default)]
+    containers: bool,
+    #[serde(default)]
     env: BTreeMap<String, String>,
 }
 
@@ -36,7 +38,7 @@ pub struct Config {
     pub env: BTreeMap<String, String>,
     /// Command to execute (CLI only).
     pub command: Vec<String>,
-    /// Whether rootless container support is enabled (CLI only).
+    /// Whether rootless container support is enabled.
     pub containers: bool,
 }
 
@@ -121,12 +123,20 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
         }
     }
 
+    let containers = if options.containers {
+        true
+    } else if options.no_containers {
+        false
+    } else {
+        raw.containers
+    };
+
     Ok(Config {
         base: raw.base,
         mounts,
         env,
         command: options.command.clone(),
-        containers: options.containers,
+        containers,
     })
 }
 
@@ -321,5 +331,36 @@ ONLY_CONFIG = "1"
             ..Options::default()
         };
         assert_err(&load(&options, &cwd, &cfg), "~");
+    }
+    #[test]
+    fn containers_config_default_and_cli_overrides() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let (cwd, cfg) = test_paths(&root);
+
+        write(&cfg, "base = \"/nix/store/base-profile\"\n");
+        let config = load(&Options::default(), &cwd, &cfg).expect("default config");
+        assert!(!config.containers);
+
+        write(
+            &cfg,
+            "base = \"/nix/store/base-profile\"\ncontainers = true\n",
+        );
+        let config = load(&Options::default(), &cwd, &cfg).expect("enabled config");
+        assert!(config.containers);
+
+        let disable = Options {
+            no_containers: true,
+            ..Options::default()
+        };
+        let config = load(&disable, &cwd, &cfg).expect("disable override");
+        assert!(!config.containers);
+
+        write(&cfg, "base = \"/nix/store/base-profile\"\n");
+        let enable = Options {
+            containers: true,
+            ..Options::default()
+        };
+        let config = load(&enable, &cwd, &cfg).expect("enable override");
+        assert!(config.containers);
     }
 }

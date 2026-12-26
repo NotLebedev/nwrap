@@ -11,6 +11,7 @@ let
   toml = pkgs.formats.toml { };
   configData = {
     base = "${base}";
+    containers = cfg.containers;
     inherit (cfg) mounts;
   } // lib.optionalAttrs (cfg.env != { }) {
     inherit (cfg) env;
@@ -42,6 +43,11 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Bind mount specs in HOST:CONTAINER[:ro|rw] form; CONTAINER[:ro|rw] mounts the same host path.";
+    };
+    containers = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Enable rootless container runtime support inside the sandbox by default. CLI --containers/--no-containers overrides.";
     };
 
     env = lib.mkOption {

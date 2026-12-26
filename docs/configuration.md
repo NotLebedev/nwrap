@@ -69,7 +69,10 @@ Rules and constraints:
 
 ## Containers inside the sandbox
 
-Rootless container runtime support (Podman) is opt-in with `--containers`. See
+Rootless container runtime support (Podman) is controlled by the `containers`
+option (`containers = true` in TOML or `programs.nwrap.containers = true` in
+Home Manager). `--containers` and `--no-containers` override the configured
+value for one run; if both flags are passed, the last one wins. See
 [containers.md](containers.md) for Podman configuration, storage persistence,
 networking, the nested user-namespace helper architecture, and isolation
 trade-offs.
@@ -149,7 +152,8 @@ or `--env` is rejected before launch. For profiles built with
 - `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`,
   `__HM_SESS_VARS_SOURCED`
 
-The sandbox `PATH` is `/run/nwrap/profile/bin`. With `--containers`, it is
+The sandbox `PATH` is `/run/nwrap/profile/bin`. When container support is
+enabled (config `containers = true` or `--containers`), it is
 `/run/nwrap/bin:/run/nwrap/profile/bin`; the first directory contains the
 `newuidmap`/`newgidmap` helper shims.
 
@@ -182,6 +186,8 @@ pass `--config <PATH>`:
 
 ```toml
 base = "/nix/store/…-nwrap-sandbox-base"
+# Optional; defaults to false.
+containers = false
 mounts = [
   "/home/alice/.pi",
   "/srv/cache:/cache:ro",

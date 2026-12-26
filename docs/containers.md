@@ -1,17 +1,20 @@
 # Containers inside the sandbox
 
 `nwrap` can run rootless container runtimes such as Podman without mounting the
-host Podman socket. This feature is opt-in: pass `--containers` to `nwrap`.
-Without the flag the sandbox has no container-specific mounts, helper binaries,
+host Podman socket. Container support is disabled by default: enable it in
+config with `containers = true` (Home Manager: `programs.nwrap.containers =
+true;`) or per run with `--containers`. `--no-containers` overrides a
+config-enabled setting; if both CLI flags are passed, the last one wins.
+When disabled the sandbox has no container-specific mounts, helper binaries,
 shims, or subordinate-ID files.
 
 ```sh
 nwrap --containers -- podman run --rm alpine id
 ```
 
-## What `--containers` adds
+## What container support adds
 
-| Need | Provided by `nwrap --containers` |
+| Need | Provided when container support is enabled |
 |---|---|
 | cgroup inspection | host `/sys/fs/cgroup` read-only when present |
 | shared-memory locks | fresh tmpfs `/dev/shm` mode `1777` |
@@ -20,7 +23,7 @@ nwrap --containers -- podman run --rm alpine id
 | subordinate IDs | filtered `/etc/subuid` and `/etc/subgid` containing only the invoking user's ranges |
 | ID mapping | `/run/nwrap/helper` broker, `/run/nwrap/shim`, and `newuidmap`/`newgidmap` symlinks |
 
-With the flag, `PATH` becomes
+When container support is enabled, `PATH` becomes
 `/run/nwrap/bin:/run/nwrap/profile/bin`; otherwise it is
 `/run/nwrap/profile/bin`. The base profile itself is unchanged: Podman is an
 extra package (`programs.nwrap.packages = [ pkgs.podman ];` or
@@ -32,6 +35,7 @@ On NixOS, expose the host container configuration (policy, registries, and
 storage defaults):
 
 ```nix
+programs.nwrap.containers = true;
 programs.nwrap.packages = [ pkgs.podman ];
 programs.nwrap.mounts = [
   # NixOS keeps these symlinks in /etc/static/containers.
@@ -42,7 +46,7 @@ programs.nwrap.mounts = [
 On non-NixOS hosts, mount `/etc/containers:/etc/containers:ro` instead. Without
 it Podman cannot find `policy.json` or registries. The host user's entries in
 `/etc/subuid` and `/etc/subgid` are still required for the outer sandbox
-(`nwrap` requires them even without `--containers`); only the invoking user's
+(`nwrap` requires them even when container support is disabled); only the invoking user's
 ranges are copied into the sandbox's `/etc/subuid` and `/etc/subgid`.
 
 Podman storage lives under the disposable `$HOME` by default, so pulled images
@@ -68,7 +72,7 @@ breaks workspace path assumptions for directories mounted at `/workspace`.
 
 ## Architecture
 
-With `--containers`, the launcher passes two sibling binaries from the `nwrap`
+With container support enabled, the launcher passes two sibling binaries from the `nwrap`
 package into the sandbox on inherited file descriptors:
 
 ```text
@@ -87,7 +91,7 @@ host nwrap
 
 1. The host launcher opens `nwrap-helper` on fd 3 and `nwrap-shim` on fd 4
    through the profile's `/run/nwrap/profile/bin/sh`, then `exec`s `unshare`
-   and `bwrap`. Without `--containers` it invokes `unshare` directly.
+   and `bwrap`. Without container support it invokes `unshare` directly.
 2. `bwrap` mounts the helper and shim read-only from those file descriptors at
    `/run/nwrap/helper` and `/run/nwrap/shim`. The entry helper runs as root in
    the outer sandbox user namespace (host subordinate UID/GID, not host root).
@@ -138,11 +142,10 @@ host nwrap
 - The shim has no capabilities; the broker has only the capabilities of
   namespace root inside the outer sandbox namespace.
 - `nwrap` itself is not exposed to the payload; only the narrow helper and shim
-  binaries are mounted when `--containers` is active.
-
+  binaries are mounted when container support is enabled.
 ## Isolation trade-offs
 
-`--containers` is deliberately opt-in because each addition expands the
+Container support is deliberately opt-in because enabling it expands the
 sandbox's attack surface:
 
 - `/sys/fs/cgroup` read-only exposes host cgroup metadata, but cannot write

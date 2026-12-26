@@ -25,7 +25,7 @@ launcher or populated during activation.
 | `/etc/hosts`, `/etc/resolv.conf` | host files (when present) | ro | launcher |
 | user mounts | host files or directories | rw/ro | config, `--mount` |
 
-With `--containers`, additional container-specific paths are added (filtered
+When container support is enabled (config `containers = true` or `--containers`), additional
 `/etc/subuid` and `/etc/subgid`, `/run/nwrap/helper`, `/run/nwrap/shim`,
 `/run/nwrap/bin/{newuidmap,newgidmap}`, `/run/nwrap/newuidmap.sock`,
 `/dev/shm`, `/sys/fs/cgroup`, `/dev/net/tun`, and `/var/tmp`). See
@@ -47,8 +47,7 @@ for shebang compatibility.
 3. The environment is cleared (`--clearenv`) and rebuilt from config/`--env`
    variables (plus `TERM` when both stdin and stdout are terminals), while the
    launcher ignores `SIGINT` so it can clean up the disposable home on Ctrl-C.
-4. With `--containers`, the launcher opens the sibling binaries
-   `nwrap-helper` and `nwrap-shim` on inherited fds and `bwrap` mounts them at
+4. With container support enabled, the launcher opens the sibling binaries
    `/run/nwrap/helper` and `/run/nwrap/shim`. `bwrap` then executes
    `/run/nwrap/helper --entry <payload>`. While still outer root, the helper:
    - creates `/run/nwrap/bin/newuidmap` and `/run/nwrap/bin/newgidmap` symlinks
@@ -61,7 +60,7 @@ for shebang compatibility.
    - ignores foreground terminal signals so Ctrl-C in the payload does not kill
      the broker, then execs `/run/nwrap/profile/entry` with the payload
      arguments.
-   Without `--containers`, `bwrap` execs `/run/nwrap/profile/entry` directly;
+   Without container support, `bwrap` execs `/run/nwrap/profile/entry` directly;
    the helper, shim, socket, filtered subuid files, and container mounts are
    absent. See [containers.md](containers.md) for the full container-support
    architecture and isolation trade-offs.
@@ -83,9 +82,9 @@ for shebang compatibility.
 `config.toml` at `/run/nwrap/profile` and expects:
 
 - `bin/` — tools added to `PATH`, including `bwrap`, `unshare`, `setpriv`, `sh`,
-  `env`, and `nix`. With `--containers`, the launcher invokes `bin/sh` to open
-  the helper and shim binaries on fds 3 and 4; without it, it runs `bin/unshare`
-  directly.
+  `env`, and `nix`. With container support enabled, the launcher invokes `bin/sh`
+  to open the helper and shim binaries on fds 3 and 4; without it, it runs
+  `bin/unshare` directly.
 - `etc/` — entries symlinked into `/etc` during activation (e.g.,
   `etc/ssl/certs`).
 - `entry` — executable sandbox entrypoint.
@@ -104,8 +103,8 @@ Fixed variables listed in `reserved-env` by `lib.buildSandbox`: `PATH`, `HOME`,
 `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`,
 `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`, and
 `__HM_SESS_VARS_SOURCED`. At runtime `PATH` is
-`/run/nwrap/profile/bin`, or `/run/nwrap/bin:/run/nwrap/profile/bin` with
-`--containers`.
+`/run/nwrap/profile/bin`, or `/run/nwrap/bin:/run/nwrap/profile/bin` when
+container support is enabled.
 
 ## Development & testing
 

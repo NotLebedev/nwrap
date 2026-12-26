@@ -132,7 +132,8 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 |---|---|
 | `-m`, `--mount <SPEC>` | Extra bind mount (repeatable). Forms: `HOST:CONTAINER[:ro\|rw]` or `CONTAINER[:ro\|rw]` (same path on host and in sandbox). Default mode is `rw`. |
 | `-e`, `--env <KEY=VALUE>` | Extra environment variable (repeatable). Overrides configured values; names reserved by the base profile are rejected. |
-| `--containers` | Enable rootless container runtime support (helper/shim binaries, filtered subordinate IDs, and container mounts). Off by default. See [docs/containers.md](docs/containers.md). |
+| `--containers` | Enable rootless container runtime support for this run (overrides `containers` in config; helper/shim binaries, filtered subordinate IDs, and container mounts). |
+| `--no-containers` | Disable rootless container runtime support for this run (overrides `containers = true` in config). |
 | `--config <PATH>` | Alternate config file path (overrides the Home Manager-managed config). |
 | `-- <COMMAND>...` | Command to run (defaults to `interactiveShell`). |
 
@@ -144,6 +145,7 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 | `programs.nwrap.packages` | list of packages | `[ ]` | Extra packages installed into the sandbox base profile (may include `activation` scripts). |
 | `programs.nwrap.interactiveShell` | package | `pkgs.bashInteractive` | Shell started when `nwrap` is invoked without a command. |
 | `programs.nwrap.mounts` | list of strings | `[ ]` | Default bind mounts applied on every run (before CLI `--mount` flags). |
+| `programs.nwrap.containers` | bool | `false` | Enable rootless container runtime support by default. CLI `--containers`/`--no-containers` overrides. |
 | `programs.nwrap.env` | attrset of strings | `{ }` | Default environment variables set inside the sandbox (CLI `--env` overrides). |
 | `programs.nwrap.package` | package | `nwrap` | Override the `nwrap` binary package. |
 
@@ -153,15 +155,18 @@ standalone (non-Home Manager) usage.
 
 ### Rootless containers (optional)
 
-Container runtime support is opt-in with `--containers`:
+Container runtime support is disabled by default. Enable it in config with
+`containers = true` (Home Manager: `programs.nwrap.containers = true;`) or per
+run with `--containers`; `--no-containers` overrides a config-enabled setting.
+If both CLI flags are passed, the last one wins.
 
 ```sh
 nwrap --containers -- podman run --rm alpine id
 ```
 
-Without the flag, Podman/other nested runtimes are unsupported and `nwrap` adds
+When disabled, Podman/other nested runtimes are unsupported and `nwrap` adds
 no container-specific mounts, helper binaries, shims, or subordinate-ID files.
-With the flag, `nwrap` provides rootless Podman support without mounting the
+When enabled, `nwrap` provides rootless Podman support without mounting the
 host Podman socket: a nested user-namespace broker translates the invoking
 user's subordinate IDs, and the sandbox gains the runtime mounts container
 tools need. See [docs/containers.md](docs/containers.md) for Podman
@@ -180,7 +185,8 @@ trade-offs.
 - **Shared Nix**: `/nix/store` and `/nix/var/nix/daemon-socket` are mounted
   read-only and `NIX_REMOTE=daemon` is set. Base tools live in
   `/run/nwrap/profile/bin` (with `/bin/sh` and `/usr/bin/env` symlinks).
-- **Optional containers**: with `--containers`, a separate helper binary
+- **Optional containers**: when container support is enabled (config
+  `containers = true` or `--containers`), a separate helper binary
   (`nwrap-helper`) starts a namespace broker and a separate shim
   (`nwrap-shim`) is exposed as `newuidmap`/`newgidmap`, allowing rootless
   Podman inside the sandbox. See [docs/containers.md](docs/containers.md).
