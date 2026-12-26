@@ -2,6 +2,7 @@
   pkgs,
   packages ? [ ],
   interactiveShell ? pkgs.bashInteractive,
+  containersConfig ? null,
 }:
 let
   lib = pkgs.lib;
@@ -26,11 +27,27 @@ let
     "NWRAP_UID"
     "NWRAP_GID"
     "NWRAP_USER"
-  ] ++ builtins.attrNames fixedEnv;
+  ]
+  ++ builtins.attrNames fixedEnv;
   exports =
     values:
     lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") values;
   shellExe = lib.getExe interactiveShell;
+
+  # Use the same policy and short-name aliases as NixOS, without host settings.
+  containerConfigFiles = pkgs.linkFarm "nwrap-container-config" (
+    if containersConfig == null then
+      {
+        "etc/containers/policy.json" = "${pkgs.skopeo.policy}/default-policy.json";
+        "etc/containers/registries.conf.d/000-shortnames.conf" = pkgs.containers-shortnames.shortnames;
+      }
+    else if builtins.isPath containersConfig || lib.types.pathInStore.check containersConfig then
+      {
+        "etc/containers" = containersConfig;
+      }
+    else
+      throw "buildSandbox: containersConfig must be a Nix path or a store directory"
+  );
 
   # Run package activation scripts in package-name order. Validate them while
   # building the profile so malformed packages do not fail only at startup.
@@ -129,6 +146,7 @@ let
       pkgs.nix
       pkgs.cacert
       pkgs.util-linux
+      containerConfigFiles
     ]
     ++ packages
     ++ [ interactiveShell ];
@@ -138,6 +156,10 @@ let
     ];
     postBuild = ''
       ${activationChecks}
+      if [ ! -d "$out/etc/containers" ]; then
+        echo "buildSandbox: containersConfig must point to a directory" >&2
+        exit 1
+      fi
       install -m755 ${activate} "$out/activate"
       install -m755 ${entry} "$out/entry"
       ln -sf ${shellExe} "$out/shell"

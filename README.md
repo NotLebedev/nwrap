@@ -160,6 +160,9 @@ Container runtime support is disabled by default. Enable it in config with
 run with `--containers`; `--no-containers` overrides a config-enabled setting.
 If both CLI flags are passed, the last one wins.
 
+Add `pkgs.podman` to the sandbox packages. The built-in profile supplies the
+container image policy and common image aliases, so no host config mount is needed.
+
 ```sh
 nwrap --containers -- podman run --rm alpine id
 ```

@@ -31,24 +31,36 @@ extra package (`programs.nwrap.packages = [ pkgs.podman ];` or
 
 ## Podman configuration
 
-On NixOS, expose the host container configuration (policy, registries, and
-storage defaults):
+Add Podman to the sandbox packages. This works on NixOS and other Linux hosts
+without mounting the host's `/etc/containers`:
 
 ```nix
-programs.nwrap.containers = true;
 programs.nwrap.packages = [ pkgs.podman ];
-programs.nwrap.mounts = [
-  # NixOS keeps these symlinks in /etc/static/containers.
-  "/etc/static/containers:/etc/containers:ro"
-];
+programs.nwrap.containers = true; # optional; use --containers for one run instead
 ```
 
-On non-NixOS hosts, mount `/etc/containers:/etc/containers:ro` instead. Without
-it Podman cannot find `policy.json` or registries. The outer sandbox still needs
-host subordinate-ID allocations even when container support is off. In container
-mode nwrap generates `/etc/subuid` and `/etc/subgid` from the actual outer maps,
-not from all the ranges configured on the host. Mount `/etc/containers` as shown
-above, not the whole of `/etc`, so nwrap can create the guest ID files.
+Profiles built with `lib.buildSandbox` include the same default image signature
+policy and short-name aliases NixOS uses. For example, `alpine` resolves to
+`docker.io/library/alpine`. The default policy does not require image signatures.
+These are just config files: they're present even when container support is off,
+so `--containers` also works with a profile that defaults to off.
+
+Podman picks its own storage and runtime defaults. nwrap does not copy host
+registry search lists, storage settings, or paths to host helper programs.
+
+For a different policy or a registry mirror, set
+`programs.nwrap.containersConfig = ./containers;` (or `containersConfig` in
+`lib.buildSandbox`). The directory replaces the defaults, so include
+`policy.json` and any other files you want Podman to use. Do not put credentials
+there: the directory goes in the Nix store. An explicit mount at
+`/etc/containers` still takes precedence if you need one.
+If you were mounting the host config just to make Podman work, you can drop
+that mount after rebuilding the profile.
+
+The outer sandbox still needs host subordinate-ID allocations even when
+container support is off. In container mode nwrap generates `/etc/subuid` and
+`/etc/subgid` from the actual outer maps. Don't mount the whole of `/etc`: nwrap
+needs its own `/etc` to create those files.
 
 The first mapped subordinate UID and GID back nwrap's setup identity and are
 not available to nested containers. For example, a mapped block of 65,536
@@ -62,7 +74,6 @@ host directories at the same paths (create them on the host first):
 
 ```nix
 programs.nwrap.mounts = [
-  "/etc/static/containers:/etc/containers:ro"
   "${config.home.homeDirectory}/.local/share/containers"
   "${config.home.homeDirectory}/.config/containers"
 ];
@@ -166,5 +177,5 @@ sandbox's attack surface:
   the socket. The socket is world-accessible inside the sandbox because the
   payload user is not root; its authority is limited to the sandbox's delegated
   ID ranges as described above.
-- `/etc/containers` is optional user configuration mounted from the host; it
-  exposes policy, registry, and storage defaults, not host container data.
+- `/etc/containers` comes from the sandbox profile by default. It does not
+  expose the host's config or container data.

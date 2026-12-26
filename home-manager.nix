@@ -1,11 +1,16 @@
 { defaultPackage, buildSandbox }:
-{ lib, config, pkgs, ... }:
+{
+  lib,
+  config,
+  pkgs,
+  ...
+}:
 let
   cfg = config.programs.nwrap;
 
   base = buildSandbox {
     inherit pkgs;
-    inherit (cfg) packages interactiveShell;
+    inherit (cfg) packages interactiveShell containersConfig;
   };
 
   json = pkgs.formats.json { };
@@ -13,7 +18,8 @@ let
     base = "${base}";
     containers = cfg.containers;
     inherit (cfg) mounts;
-  } // lib.optionalAttrs (cfg.env != { }) {
+  }
+  // lib.optionalAttrs (cfg.env != { }) {
     inherit (cfg) env;
   };
 in
@@ -48,6 +54,17 @@ in
       type = lib.types.bool;
       default = false;
       description = "Enable rootless container runtime support inside the sandbox by default. CLI --containers/--no-containers overrides.";
+    };
+
+    containersConfig = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = lib.literalExpression "./containers";
+      description = ''
+        Directory to use as the sandbox's /etc/containers instead of the bundled
+        policy and short-name aliases. Use a Nix path or a store directory. Do not
+        include credentials: these files go in the Nix store.
+      '';
     };
 
     env = lib.mkOption {

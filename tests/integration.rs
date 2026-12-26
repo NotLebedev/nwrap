@@ -89,6 +89,8 @@ fn base_profile_supplies_tools_and_environment() {
         "test \"$NIX_REMOTE\" = daemon; ",
         "test \"$TMPDIR\" = /tmp; ",
         "test -d /etc/ssl/certs; ",
+        "test -s /etc/containers/policy.json; ",
+        "grep -Fq 'docker.io/library/alpine' /etc/containers/registries.conf.d/000-shortnames.conf; ",
         "test -L /bin/sh; ",
         "test -L /usr/bin/env; ",
         "test \"$(readlink -f /usr/bin/env)\" = \"$(readlink -f \"$(command -v env)\")\"; ",
