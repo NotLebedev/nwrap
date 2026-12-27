@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::bwrap::NIX_DAEMON_DIR;
+use crate::mount::NIX_DAEMON_DIR;
 use crate::userns;
 
 const LEGACY_TIOCSTI: &str = "/proc/sys/dev/tty/legacy_tiocsti";
@@ -61,12 +61,14 @@ fn check_base_profile(base: &Path) -> Result<()> {
     let shell = base.join("shell");
     fs::metadata(&shell)
         .with_context(|| format!("base profile has no usable shell ({})", shell.display()))?;
-    let probe = base.join("check-nix-and-exec");
-    ensure!(
-        fs::metadata(&probe)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0),
-        "base profile has no executable Nix trust check at {}; rebuild it with the current lib.buildSandbox",
-        probe.display()
-    );
+    for script in ["enter", "check-nix-and-exec"] {
+        let path = base.join(script);
+        ensure!(
+            fs::metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0),
+            "base profile has no executable {}: rebuild it with the current lib.buildSandbox",
+            path.display()
+        );
+    }
     Ok(())
 }
