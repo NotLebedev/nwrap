@@ -7,8 +7,10 @@
 let
   lib = pkgs.lib;
   caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  daemonSocket = "/nix/var/nix/daemon-socket/socket";
   fixedEnv = {
     NIX_REMOTE = "daemon";
+    NIX_DAEMON_SOCKET_PATH = daemonSocket;
     NIX_CONFIG = "experimental-features = nix-command flakes";
     SSL_CERT_FILE = caBundle;
     NIX_SSL_CERT_FILE = caBundle;
@@ -105,6 +107,36 @@ let
     ${lib.concatMapStringsSep "\n" lib.escapeShellArg activationScripts}
   '';
 
+  # Run by entry after dropping privileges, so the daemon sees the same
+  # credentials and mounts here as it will see from the payload.
+  checkNixAndExec = pkgs.writeShellScript "nwrap-check-nix-and-exec" ''
+    set -eu
+    refuse() {
+      printf 'nwrap: not safe to run on this host: %s\n' "$1" >&2
+      exit 2
+    }
+
+    # Ignore per-user and system Nix settings for this query. It must check
+    # nwrap's shared daemon, even if the payload config selects another store.
+    info=$(${lib.getExe' pkgs.coreutils-full "env"} -i \
+      NIX_REMOTE=daemon NIX_DAEMON_SOCKET_PATH=${daemonSocket} \
+      NIX_CONF_DIR=/dev/null NIX_USER_CONF_FILES=/dev/null \
+      ${lib.getExe' pkgs.coreutils-full "timeout"} --kill-after=1s 5s \
+      ${lib.getExe' pkgs.nix "nix"} --extra-experimental-features nix-command store info --json </dev/null) || {
+      case $? in
+        124|137) refuse 'Nix daemon trust check timed out' ;;
+        *) refuse 'could not query the local Nix daemon' ;;
+      esac
+    }
+    trust=$(printf '%s' "$info" | ${lib.getExe pkgs.jq} -cs \
+      'if length == 1 and (.[0] | type) == "object" then .[0].trusted else null end') \
+      || refuse 'could not read the Nix daemon trust result'
+    case $trust in
+      false) exec -- "$@" ;;
+      true) refuse 'the local Nix daemon trusts this user; remove that trust before running nwrap' ;;
+      *) refuse 'the local Nix daemon did not report whether this user is trusted' ;;
+    esac
+  '';
   # Starts as root and leaves as the invoking user: the payload must never hold
   # capabilities, and must not be able to undo what activation did.
   entry = pkgs.writeShellScript "nwrap-entry" ''
@@ -131,7 +163,7 @@ let
     unset NWRAP_UID NWRAP_GID NWRAP_USER
     ${builtins.concatStringsSep "\n    " (exports fixedEnv)}
     exec "$profile"/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups \
-      --bounding-set=-all --no-new-privs -- "$@"
+      --bounding-set=-all --no-new-privs -- "$profile"/check-nix-and-exec "$@"
   '';
 
   self = pkgs.buildEnv {
@@ -162,6 +194,7 @@ let
       fi
       install -m755 ${activate} "$out/activate"
       install -m755 ${entry} "$out/entry"
+      install -m755 ${checkNixAndExec} "$out/check-nix-and-exec"
       ln -sf ${shellExe} "$out/shell"
       printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
     '';

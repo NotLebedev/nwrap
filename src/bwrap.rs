@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-pub const DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket";
+pub(crate) const NIX_DAEMON_DIR: &str = "/nix/var/nix/daemon-socket";
 const WORKSPACE: &str = "/workspace";
 /// Stable sandbox path for the base profile, like NixOS's `/run/current-system/sw`.
 const PROFILE: &str = "/run/nwrap/profile";
@@ -47,7 +47,7 @@ const CONTAINER_MOUNT_DIRS: &[&str] = &["/dev/net", "/run/nwrap/bin", "/sys", "/
 /// Host and sandbox locations the invocation is assembled from.
 #[derive(Debug, Clone)]
 pub struct Layout {
-    /// Base profile directory from `config.json` (`bin`, `etc`, `activate`, `entry`, `shell`).
+    /// Base profile directory from `config.json`.
     pub sandbox_base: PathBuf,
     /// Host home path, also the sandbox `$HOME` mount destination.
     pub home: PathBuf,
@@ -71,9 +71,11 @@ pub fn workspace_target(workspace: &Path, home: &Path) -> PathBuf {
     }
 }
 
-/// Container setup writes generated files on the private root and relies on
-/// its own procfs and control directory after Bubblewrap installs the mounts.
-pub fn validate_container_mounts(config: &Config, layout: &Layout) -> Result<()> {
+/// Keep the base profile, its Nix store dependencies, and the checked daemon
+/// visible after all binds. Container setup also needs its own control paths.
+pub fn validate_mounts(config: &Config, layout: &Layout) -> Result<()> {
+    let always_reserved = [PROFILE, "/nix/store", NIX_DAEMON_DIR];
+    let container_reserved = ["/etc/subuid", "/etc/subgid", "/proc", "/run/nwrap"];
     let targets = [&layout.home, &layout.workspace_target]
         .into_iter()
         .chain(config.mounts.iter().map(|mount| &mount.container));
@@ -87,7 +89,10 @@ pub fn validate_container_mounts(config: &Config, layout: &Layout) -> Result<()>
                 target.display()
             );
         }
-        for reserved in ["/etc/subuid", "/etc/subgid", "/proc", "/run/nwrap"] {
+        for reserved in always_reserved
+            .into_iter()
+            .chain(container_reserved.into_iter().filter(|_| config.containers))
+        {
             let reserved = Path::new(reserved);
             if target.starts_with(reserved) || reserved.starts_with(target) {
                 anyhow::bail!(
@@ -243,7 +248,7 @@ fn push_mounts(
     argv.pair("--chdir", &layout.workspace_target);
 
     argv.triple("--ro-bind", "/nix/store", "/nix/store");
-    argv.triple("--ro-bind", DAEMON_SOCKET, DAEMON_SOCKET);
+    argv.triple("--ro-bind", NIX_DAEMON_DIR, NIX_DAEMON_DIR);
     argv.triple("--bind", &layout.sandbox_home, &layout.home);
     mounted.push(layout.home.clone());
     argv.triple("--bind", &layout.workspace, &layout.workspace_target);
@@ -411,19 +416,29 @@ mod tests {
     }
 
     #[test]
-    fn container_mounts_keep_setup_paths_private() {
+    fn mounts_keep_setup_paths_private() {
         let layout = layout();
         let mut config = plan(&["true"]);
-        for (target, allowed) in [
-            ("/etc/containers", true),
-            ("/etc", false),
-            ("/etc/subuid", false),
-            ("/proc", false),
-            ("/run", false),
-            ("/run/nwrap/bin", false),
+        for (target, base_allowed, containers_allowed) in [
+            ("/nix", false, false),
+            ("/nix/store/something", false, false),
+            ("/nix/var/nix/daemon-socket/socket", false, false),
+            ("/run", false, false),
+            ("/run/nwrap/profile/check-nix-and-exec", false, false),
+            ("/etc/containers", true, true),
+            ("/etc", true, false),
+            ("/etc/subuid", true, false),
+            ("/proc", true, false),
+            ("/run/nwrap/bin", true, false),
         ] {
             config.mounts[0].container = PathBuf::from(target);
-            assert_eq!(validate_container_mounts(&config, &layout).is_ok(), allowed);
+            config.containers = false;
+            assert_eq!(validate_mounts(&config, &layout).is_ok(), base_allowed);
+            config.containers = true;
+            assert_eq!(
+                validate_mounts(&config, &layout).is_ok(),
+                containers_allowed
+            );
         }
     }
 

@@ -68,12 +68,69 @@ fn nix_daemon_is_reachable_from_inside() {
         return;
     };
 
-    let out = run.nwrap(&["--", "nix", "store", "info"]);
+    let out = run.nwrap(&["--", "nix", "store", "info", "--json"]);
 
     assert_exit(&out, 0);
-    let err = stderr(&out);
-    assert!(err.contains("Store URL: daemon"), "{err}");
-    assert!(err.contains("Trusted: 0"), "{err}");
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).expect("daemon info JSON");
+    assert_eq!(info["url"], "daemon");
+    assert_eq!(info["trusted"], false);
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn nix_trust_preflight_gates_payload() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let profiles = build_fixture("probeFixtures");
+    let config = run.tmp.path().join("probe.json");
+    let payload = concat!(
+        "set -e; ",
+        "{ id -u; id -G; stat -c '%d:%i' \"$NIX_DAEMON_SOCKET_PATH\"; } > payload-context; ",
+        "touch payload-ran"
+    );
+    for (profile, refusal) in [
+        ("untrusted", None),
+        ("trusted", Some("daemon trusts this user")),
+        ("unknown", Some("did not report")),
+        ("missing", Some("did not report")),
+        ("notBoolean", Some("did not report")),
+        ("malformed", Some("could not read")),
+        ("multiple", Some("did not report")),
+        ("commandError", Some("could not query")),
+        ("timedOut", Some("trust check timed out")),
+    ] {
+        let base = profiles.join(profile);
+        fs::write(&config, serde_json::json!({"base": base}).to_string()).expect("write config");
+        for mode in ["--no-containers", "--containers"] {
+            let out = run.nwrap(&[
+                mode,
+                "--config",
+                path_str(&config),
+                "--",
+                "sh",
+                "-c",
+                payload,
+            ]);
+            let marker = run.workspace.path().join("payload-ran");
+            if let Some(reason) = refusal {
+                assert_exit(&out, 2);
+                let err = stderr(&out);
+                assert!(
+                    err.contains("nwrap: not safe to run on this host:"),
+                    "{err}"
+                );
+                assert!(err.contains(reason), "{err}");
+                assert!(!marker.exists(), "{profile} {mode} launched the payload");
+            } else {
+                assert_exit(&out, 0);
+                assert!(stderr(&out).contains("fixture warning"));
+                let context = |file| fs::read(run.workspace.path().join(file)).expect("context");
+                assert_eq!(context("probe-context"), context("payload-context"));
+                fs::remove_file(marker).expect("remove payload marker");
+            }
+        }
+    }
 }
 
 #[test]
@@ -685,7 +742,7 @@ impl Sandbox {
     fn start() -> Self {
         let root = tempdir().expect("sandbox root");
         let home = root.path().join("home");
-        let base = build_fixture_base();
+        let base = build_fixture("sandboxBase");
         let config = home.join(".config/nwrap/config.json");
         fs::create_dir_all(config.parent().expect("config parent"))
             .expect("create config directory");
@@ -744,8 +801,8 @@ impl SandboxRun {
     }
 }
 
-/// Build the profile from `tests/fixtures/build-sandbox` against this checkout.
-fn build_fixture_base() -> PathBuf {
+/// Build an output from `tests/fixtures/build-sandbox` against this checkout.
+fn build_fixture(output: &str) -> PathBuf {
     let build = Command::new("nix")
         .args([
             "build",
@@ -759,7 +816,7 @@ fn build_fixture_base() -> PathBuf {
         .arg(format!("path:{REPO}"))
         .arg("--print-out-paths")
         .arg(format!(
-            "path:{}#sandboxBase",
+            "path:{}#{output}",
             fixture("build-sandbox").display()
         ))
         .env("NIX_REMOTE", "daemon")
@@ -799,6 +856,11 @@ fn sandbox() -> Option<&'static Sandbox> {
 /// The root mapping needs the privileged map helpers and a subordinate range
 /// for the invoking user; without them the sandbox cannot start at all.
 fn userns_gate() -> Option<String> {
+    let terminal_setting = "/proc/sys/dev/tty/legacy_tiocsti";
+    if !fs::read_to_string(terminal_setting).is_ok_and(|value| value.trim() == "0") {
+        return Some(format!("{terminal_setting} must be readable and set to 0"));
+    }
+
     for helper in ["newuidmap", "newgidmap"] {
         if which::which(helper).is_err() {
             return Some(format!("{helper} not found on PATH"));
@@ -839,13 +901,9 @@ fn nix_gate() -> Option<String> {
             resolved.display()
         ));
     }
-    let daemon = fs::read_dir("/nix/var/nix/daemon-socket").is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
-    });
-    if !daemon {
-        return Some("no running nix daemon socket in /nix/var/nix/daemon-socket".to_owned());
+    let socket = "/nix/var/nix/daemon-socket/socket";
+    if !fs::metadata(socket).is_ok_and(|meta| meta.file_type().is_socket()) {
+        return Some(format!("no Nix daemon socket at {socket}"));
     }
     if env::consts::ARCH != "x86_64" {
         return Some(format!(

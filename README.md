@@ -40,27 +40,10 @@ daemon directly.
 
 [bubblewrap]: https://github.com/containers/bubblewrap
 
-## Requirements
-
-- **Linux (`x86_64-linux`)** with a running multi-user Nix daemon
-  (`/nix/var/nix/daemon-socket`).
-- **Unprivileged user namespaces with subordinate UID/GID ranges**
-  (`newuidmap`/`newgidmap` helpers and entries for your user in `/etc/subuid`
-  and `/etc/subgid`).
-
-On **NixOS**, both are enabled by default for every normal user
-(`users.users.<name>.isNormalUser = true` sets `autoSubUidGidRange = true`, and
-`programs.shadow` provides the privileged `newuidmap`/`newgidmap` wrappers).
-
-You can verify a host satisfies the requirements with:
-
-```sh
-test -S /nix/var/nix/daemon-socket/socket && echo "nix daemon ok"
-which newuidmap newgidmap
-grep "^$USER:" /etc/subuid /etc/subgid
-```
 
 ## Setup (Home Manager)
+
+See the [host requirements](docs/configuration.md#requirements) if startup fails.
 
 Add this flake to your inputs and enable `programs.nwrap`. The Home Manager
 module builds your base sandbox profile, installs `nwrap`, writes its config,

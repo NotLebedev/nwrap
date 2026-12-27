@@ -3,6 +3,37 @@
 This guide covers mount rules, custom package activation scripts, environment
 variable handling, exit codes, and standalone (non-Home Manager) usage.
 
+## Requirements
+
+- **Linux (`x86_64-linux`)** with the `dev.tty.legacy_tiocsti` sysctl present
+  and set to `0`. The control was added in Linux 6.2; a backport works too.
+  The setting disables legacy terminal input injection, not all terminal
+  interactions.
+- **Working Linux namespaces**: user, mount, PID, IPC, and UTS. `unshare` and
+  Bubblewrap verify these during startup. The user namespace needs subordinate
+  UID/GID mappings and privileged `newuidmap` and `newgidmap` helpers (typically
+  `/etc/subuid` and `/etc/subgid`).
+- **A running multi-user Nix daemon** at `/nix/var/nix/daemon-socket/socket`.
+  The daemon must report `trusted: false` when queried as the sandboxed user.
+  If it trusts the user, check `trusted-users` for the user and any matching
+  group. If nwrap cannot verify trust, it will not start the command.
+  See the [Nix documentation on `trusted-users`](https://nix.dev/manual/nix/stable/command-ref/conf-file.html#conf-trusted-users).
+
+On **NixOS**, normal users get subordinate IDs by default
+(`users.users.<name>.isNormalUser = true` enables `autoSubUidGidRange`), and
+`programs.shadow` provides the privileged mapping helpers. You can check the
+basic host setup with:
+
+```sh
+cat /proc/sys/dev/tty/legacy_tiocsti # must print 0
+test -S /nix/var/nix/daemon-socket/socket && echo "Nix daemon socket found"
+command -v newuidmap newgidmap
+grep "^$USER:" /etc/subuid /etc/subgid
+```
+
+These are quick checks; nwrap verifies real namespace setup and queries Nix
+from inside the sandbox on every launch.
+
 ## Home Manager configuration
 
 All common settings live under `programs.nwrap` when using
@@ -52,6 +83,10 @@ Rules and constraints:
   host paths. CLI `-m`/`--mount` host paths may be relative to the current
   directory.
 - **Container paths**: always absolute, and cannot contain `:` or `..`.
+- **Reserved destinations**: mounts may not overlap `/nix/store`,
+  `/nix/var/nix/daemon-socket`, or `/run/nwrap/profile`, including their parent
+  directories and paths beneath them. Container mode also reserves `/proc`,
+  `/run/nwrap`, `/etc/subuid`, and `/etc/subgid`.
 - **No tilde expansion**: `nwrap` does not expand `~` — use
   `"${config.home.homeDirectory}/..."` in Nix or `"$HOME/..."` in the shell.
 - **Sources must exist**: every host source path must already exist before
@@ -147,7 +182,7 @@ or `--env` is rejected before launch. For profiles built with
 
 - `PATH`, `HOME`, `TMPDIR`
 - `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`
-- `NIX_REMOTE`, `NIX_CONFIG`
+- `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`, `NIX_CONFIG`
 - `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`
 - `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`,
   `__HM_SESS_VARS_SOURCED`
@@ -163,7 +198,7 @@ enabled (config `"containers": true` or `--containers`), it is
 | ----- | ----------------------------------------------------------------- |
 | `0`   | Command exited cleanly                                            |
 | `1`   | Usage, config, mount, user-namespace, or I/O error                |
-| `2`   | Nix daemon socket missing or unreachable                          |
+| `2`   | Host preflight or Nix daemon trust check refused to launch         |
 | `66`  | Sandbox activation script failed                                  |
 | other | Exit status of the command (`128 + signal` if killed by a signal) |
 
@@ -179,6 +214,9 @@ nwrap.lib.buildSandbox {
   packages = with pkgs; [ git direnv ripgrep fd jq ];
 }
 ```
+
+If you upgrade `nwrap`, rebuild the profile with the matching `lib.buildSandbox`.
+Older profiles without `check-nix-and-exec` are rejected before launch.
 
 Keep a GC root for the built profile, then create
 `$XDG_CONFIG_HOME/nwrap/config.json` (default `~/.config/nwrap/config.json`) or

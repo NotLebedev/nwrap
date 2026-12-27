@@ -2,10 +2,7 @@
 //! file, resolves them into a `Config`, and runs `bwrap` with the resolved
 //! arguments.
 
-use std::fmt;
-use std::fs;
-use std::io::{self, IsTerminal};
-use std::os::unix::fs::FileTypeExt;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -14,39 +11,14 @@ use anyhow::{Context, Result, bail};
 use nwrap::bwrap::{self, Layout};
 use nwrap::config;
 use nwrap::signal::IgnoreSigint;
-use nwrap::{cli, mount, userns};
-
-#[derive(Debug)]
-struct ExitError {
-    code: u8,
-    message: String,
-}
-
-impl ExitError {
-    fn new(code: u8, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for ExitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ExitError {}
+use nwrap::{cli, mount, userns, validate_host};
 
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error:#}");
-            error
-                .downcast_ref::<ExitError>()
-                .map_or(ExitCode::FAILURE, |err| ExitCode::from(err.code))
+            ExitCode::FAILURE
         }
     }
 }
@@ -63,15 +35,11 @@ fn run() -> Result<ExitCode> {
         .context("could not find configuration directory")?;
     let config = config::load(&options, &cwd, &default_config)?;
 
-    ensure_nix_daemon()?;
-
-    // The sandbox identities are environment prerequisites; check them before
-    // touching the base profile.
     let identity = userns::current()?;
-    userns::ensure_helpers()?;
-
-    let sandbox_base = config.base.clone();
-    ensure_base_profile(&sandbox_base)?;
+    if let Err(error) = validate_host::check(&config.base) {
+        eprintln!("nwrap: not safe to run on this host: {error:#}");
+        return Ok(ExitCode::from(2));
+    }
     let host_home = host_home()?;
     let workspace_target = bwrap::workspace_target(&cwd, &host_home);
     let sandbox_home = tempfile::Builder::new()
@@ -81,16 +49,14 @@ fn run() -> Result<ExitCode> {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let layout = Layout {
-        sandbox_base,
+        sandbox_base: config.base.clone(),
         home: host_home,
         sandbox_home: sandbox_home.path().to_path_buf(),
         workspace: cwd,
         workspace_target,
     };
 
-    if config.containers {
-        bwrap::validate_container_mounts(&config, &layout)?;
-    }
+    bwrap::validate_mounts(&config, &layout)?;
 
     let term = std::env::var_os("TERM");
     mount::prepare(
@@ -105,60 +71,6 @@ fn run() -> Result<ExitCode> {
     // Ctrl-C during cleanup behaves normally again.
     let _sigint = interactive.then(IgnoreSigint::install).transpose()?;
     bwrap::run(&layout, &identity, &argv, config.containers)
-}
-
-/// Fail early with exit status 2 when the host nix daemon socket is missing.
-fn ensure_nix_daemon() -> Result<()> {
-    let entries = match fs::read_dir(bwrap::DAEMON_SOCKET) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(ExitError::new(
-                2,
-                format!(
-                    "nix daemon socket directory not found: {}. \
-                     The sandbox relies on a local nix daemon (NIX_REMOTE=daemon). \
-                     Install one (e.g. 'systemctl enable --now nix-daemon' on the host, \
-                     or run 'nix-daemon &' as root) and try again.",
-                    bwrap::DAEMON_SOCKET
-                ),
-            )
-            .into());
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", bwrap::DAEMON_SOCKET));
-        }
-    };
-
-    let has_socket = entries
-        .flatten()
-        .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()));
-    if !has_socket {
-        return Err(ExitError::new(
-            2,
-            format!(
-                "no nix daemon socket found in {}. The directory exists but \
-                 contains no socket — is the daemon running? Start it (e.g. 'systemctl \
-                 enable --now nix-daemon' or 'nix-daemon &') and try again.",
-                bwrap::DAEMON_SOCKET
-            ),
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// Check that the configured base profile exists and provides `shell`.
-fn ensure_base_profile(sandbox_base: &Path) -> Result<()> {
-    if !sandbox_base.is_dir() {
-        bail!(
-            "base profile is not a directory: {}",
-            sandbox_base.display()
-        );
-    }
-    let shell = sandbox_base.join("shell");
-    fs::metadata(&shell)
-        .with_context(|| format!("base profile has no usable shell ({})", shell.display()))?;
-    Ok(())
 }
 
 /// The host home path becomes the sandbox HOME and the mount point for the

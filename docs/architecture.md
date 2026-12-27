@@ -75,9 +75,20 @@ for shebang compatibility.
      entries for `root` and the invoking user (no NSS config or `/etc/gitconfig`
      is provided), and executes any package `activation` scripts in
      package-name order.
-   - `entry` then exports the profile's fixed runtime variables and `exec`s the
-     payload (or `/run/nwrap/profile/shell`) via `setpriv` as the host UID/GID
-     with all capabilities cleared and `no-new-privs` enabled.
+   - As the last startup step, `entry` switches to the invoking UID/GID with
+     `setpriv` and runs the profile's `check-nix-and-exec` script with the
+     payload's credentials, cleared capabilities, and `no-new-privs`. It
+     queries the fixed local Nix daemon socket, ignoring client configuration.
+     Nix has five seconds to respond, with one extra second to force
+     termination. Only a JSON boolean `trusted: false` lets the script exec
+     the command or default shell.
+
+Before namespace setup, the launcher checks the host terminal setting, the
+canonical Nix daemon socket, the base profile, and the mapping helpers. `unshare`
+and Bubblewrap then exercise the required kernel features directly. Their errors
+abort startup before activation or the payload. Cgroup isolation is best-effort;
+container-only mounts and the mapping broker are only set up in container mode.
+
 ## Base profile contract
 
 `nwrap` does not build anything itself; it mounts the directory from `base` in
@@ -90,9 +101,14 @@ for shebang compatibility.
 - `etc/` — entries symlinked into `/etc` during activation (e.g.,
   `etc/ssl/certs`).
 - `entry` — executable sandbox entrypoint.
+- `check-nix-and-exec` — executable invoked by `entry` after dropping
+  privileges. It execs the command only after verifying daemon trust.
 - `shell` — executable (or symlink to executable) default interactive shell.
 - `reserved-env` *(optional)* — newline-separated variable names that users may
   not override via config or `--env`.
+
+Base profiles without `check-nix-and-exec` must be rebuilt with the current
+`lib.buildSandbox`.
 
 `lib.buildSandbox` (`lib/build-sandbox.nix`) produces a conformant profile
 containing Bash, bubblewrap, Nix, coreutils, findutils, GNU grep/sed, `cacert`,
@@ -101,8 +117,8 @@ package in `packages` may define an `activation` attribute pointing to an
 executable script (validated at build time and run during activation).
 
 Fixed variables listed in `reserved-env` by `lib.buildSandbox`: `PATH`, `HOME`,
-`NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `NIX_REMOTE`, `NIX_CONFIG`,
-`SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`,
+`NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`,
+`NIX_CONFIG`, `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`,
 `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`, and
 `__HM_SESS_VARS_SOURCED`. At runtime `PATH` is
 `/run/nwrap/profile/bin`, or `/run/nwrap/bin:/run/nwrap/profile/bin` when
