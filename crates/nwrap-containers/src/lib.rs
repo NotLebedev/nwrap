@@ -14,7 +14,7 @@ pub use helper::main as helper_main;
 pub use shim::main as shim_main;
 
 // Runtime interface with the nwrap launcher.
-const PROFILE_ENTRY: &str = "/run/nwrap/profile/entry";
+const PROFILE_ENTRY: &str = "/run/nwrap/profile/enter";
 const HELPER_ENTRY_FLAG: &str = "--entry";
 const HELPER_PATH: &str = "/run/nwrap/helper";
 const SHIM_PATH: &str = "/run/nwrap/shim";

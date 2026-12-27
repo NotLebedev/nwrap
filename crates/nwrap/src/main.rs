@@ -8,14 +8,12 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
-use bwrap::Layout;
-use signal::IgnoreSigint;
+use mount::Layout;
 
 mod bwrap;
 mod cli;
 mod config;
 mod mount;
-mod signal;
 mod userns;
 mod validate_host;
 
@@ -49,40 +47,27 @@ fn run() -> Result<ExitCode> {
         return Ok(ExitCode::from(2));
     }
     let host_home = host_home()?;
-    let workspace_target = bwrap::workspace_target(&cwd, &host_home);
-    let sandbox_home = tempfile::Builder::new()
-        .prefix("nwrap-home.")
-        .tempdir()
-        .context("cannot create a temporary home directory")?;
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-
     let layout = Layout {
         sandbox_base: config.base.clone(),
+        workspace_target: mount::workspace_target(&cwd, &host_home),
         home: host_home,
-        sandbox_home: sandbox_home.path().to_path_buf(),
         workspace: cwd,
-        workspace_target,
     };
-
-    bwrap::validate_mounts(&config, &layout)?;
-
+    let mounts = mount::plan(&config.mounts, &layout, config.containers)?;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let term = std::env::var_os("TERM");
-    mount::prepare(
-        &config.mounts,
-        &layout.home,
-        &layout.sandbox_home,
-        &layout.workspace,
-        &layout.workspace_target,
-    )?;
-    let argv = bwrap::run_argv(&config, &layout, &identity, interactive, term.as_deref());
-    // The guard is dropped before `sandbox_home` is cleaned up, so a second
-    // Ctrl-C during cleanup behaves normally again.
-    let _sigint = interactive.then(IgnoreSigint::install).transpose()?;
+    let argv = bwrap::run_argv(
+        &config,
+        &layout,
+        &mounts,
+        &identity,
+        interactive,
+        term.as_deref(),
+    );
     bwrap::run(&layout, &identity, &argv, config.containers)
 }
 
-/// The host home path becomes the sandbox HOME and the mount point for the
-/// disposable home, so paths under it keep the same absolute location.
+/// Use the host home path inside the sandbox, but not its contents.
 fn host_home() -> Result<PathBuf> {
     let home = std::env::home_dir().context("HOME is not set")?;
     if !home.is_absolute() || home == Path::new("/") {

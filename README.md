@@ -171,8 +171,9 @@ trade-offs.
   certs from the profile), and `/run/nwrap/profile`.
 - **Workspace & disposable home**: the working directory is bind-mounted
   read-write after the trusted-directory check (at its real path if strictly
-  inside `$HOME`, otherwise at `/workspace`). `$HOME` is backed by a fresh
-  temporary directory deleted when `nwrap` exits.
+  inside `$HOME`, otherwise at `/workspace`). `$HOME` keeps its host path but
+  starts empty on the sandbox's tmpfs. To keep files there between runs, write
+  them to the workspace or to an explicit writable mount.
 - **Shared Nix**: `/nix/store` and `/nix/var/nix/daemon-socket` are mounted
   read-only and `NIX_REMOTE=daemon` is set. Base tools live in
   `/run/nwrap/profile/bin` (with `/bin/sh` and `/usr/bin/env` symlinks).

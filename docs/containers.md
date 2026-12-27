@@ -71,8 +71,10 @@ allocation; changing the ranges can also affect persistent container storage.
 ### Keep images between runs
 
 By default, rootless Podman uses `~/.local/share/containers/storage` inside
-nwrap's disposable home. If you want images to persist, give nwrap its own
-writable store. Create `~/.local/share/nwrap/podman-storage` on the host first:
+nwrap's disposable tmpfs home. That store disappears when the sandbox exits.
+Large images can consume RAM and swap; for persistence or disk-backed storage,
+give nwrap its own writable store. Create `~/.local/share/nwrap/podman-storage`
+on the host first:
 
 ```nix
 programs.nwrap.mounts = let
@@ -126,8 +128,8 @@ host nwrap
   +-- nwrap-helper (fd 3 -> /run/nwrap/helper)
   +-- nwrap-shim   (fd 4 -> /run/nwrap/shim)
   `-- host unshare --map-auto --map-user=<uid> --map-group=<gid> --setuid=0 --setgid=0
-        `-- bwrap ... -- /run/nwrap/helper --entry <payload>
-              `-- /run/nwrap/profile/entry
+        `-- bwrap ... -- /run/nwrap/helper --entry <private-home-dirs> -- <payload>
+              `-- /run/nwrap/profile/enter
                     |-- activate (capabilities dropped)
                     `-- payload as <uid>/<gid> (capabilities cleared)
                           `-- podman
@@ -145,9 +147,10 @@ host nwrap
    symlinks, then starts `/run/nwrap/helper --broker` in a separate process group.
    The broker confirms readiness on a private channel after opening the public
    socket and setting its mode to `0666`. Only then does the helper exec
-   `/run/nwrap/profile/entry`. If setup fails or readiness takes more than five
+   `/run/nwrap/profile/enter`. If setup fails or readiness takes more than five
    seconds, nwrap reports the error and does not run the payload.
-4. The profile entry runs activation with all capabilities dropped, then drops
+4. The profile entry gives the invoking user ownership of the private tmpfs
+   home directories, runs activation with all capabilities dropped, then drops
    to the invoking user's UID/GID with no capabilities and `no-new-privs`.
 5. When Podman (or another nested runtime) calls `newuidmap`/`newgidmap`, the
    shim parses the standard arguments and sends one newline-terminated JSON

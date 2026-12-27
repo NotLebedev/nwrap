@@ -422,9 +422,21 @@ fn nested_mount_destinations_are_usable() {
     let home = path_str(&run.sandbox.home);
     let deep = format!("{home}/nested/deep");
     let mount = format!("{}:{deep}", host.path().display());
-    let probe = format!("echo mounted > {deep}/file");
-
-    let out = run.nwrap(&["--mount", &mount, "--", "sh", "-c", &probe]);
+    let config_file = host.path().join("config");
+    fs::write(&config_file, "mounted file").expect("write mount source");
+    let file_mount = format!("{}:{home}/nested/config:ro", config_file.display());
+    let out = run.nwrap(&[
+        "--mount",
+        &mount,
+        "--mount",
+        &file_mount,
+        "--",
+        "sh",
+        "-ec",
+        r#"echo mounted > "$HOME/nested/deep/file"
+           test "$(cat "$HOME/nested/config")" = 'mounted file'
+           mkdir "$HOME/nested/sibling""#,
+    ]);
 
     assert_exit(&out, 0);
     let written = fs::read_to_string(host.path().join("file")).expect("read the mounted file");
@@ -799,28 +811,21 @@ fn workspace_inside_home_keeps_its_host_path() {
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn sandbox_home_is_removed_after_the_run() {
+fn sandbox_home_is_private_tmpfs_and_starts_fresh() {
     let Some(run) = SandboxRun::start() else {
         return;
     };
-    fs::write(run.tmp.path().join("keep.txt"), "user data").expect("write the keep file");
-
-    let out = run.nwrap(&["--", "true"]);
+    let out = run.sh(r#"test "$(stat -f -c %T "$HOME")" = tmpfs &&
+           test "$(stat -c '%u:%g:%a' "$HOME")" = "$(id -u):$(id -g):700" &&
+           touch "$HOME/marker""#);
     assert_exit(&out, 0);
-
-    let leftovers: Vec<_> = fs::read_dir(run.tmp.path())
-        .expect("read the temp dir")
-        .flatten()
-        .map(|entry| entry.file_name())
-        .filter(|name| name.to_string_lossy().starts_with("nwrap-home."))
-        .collect();
+    assert!(!run.sandbox.home.join("marker").exists());
+    assert_exit(&run.sh(r#"test ! -e "$HOME/marker""#), 0);
     assert!(
-        leftovers.is_empty(),
-        "disposable homes left behind: {leftovers:?}"
-    );
-    assert!(
-        run.tmp.path().join("keep.txt").exists(),
-        "only the disposable home may be removed"
+        fs::read_dir(run.tmp.path())
+            .expect("read host TMPDIR")
+            .next()
+            .is_none()
     );
 }
 

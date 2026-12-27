@@ -119,15 +119,14 @@ Rules and constraints:
 - **No tilde expansion**: `nwrap` does not expand `~` — use
   `"${config.home.homeDirectory}/..."` in Nix or `"$HOME/..."` in the shell.
 - **Sources must exist**: every host source path must already exist before
-  launching. `nwrap` never creates files or directories outside its disposable
-  home.
+  launching.
 - **Mount-point creation**:
-    - Inside the disposable `$HOME`, missing parent directories and mount-point
-      stubs (empty file or directory matching the source type) are created
-      automatically.
-    - Inside another host bind mount (for example, nesting a mount inside your
-      project directory), `nwrap` refuses to modify the host tree — the target
-      path must already exist with the same type (file or directory).
+    - In the sandbox's private filesystem (including the default `$HOME`),
+      missing parent directories and mount points are created automatically.
+    - Inside an earlier host bind mount (for example, in the workspace), the
+      destination must already exist and match the source type (file or
+      directory). The path from the earlier mount to that destination may not
+      cross a symlink. Don't rename or replace those targets during startup.
 - **Order**: configured mounts are applied in order, followed by CLI `--mount`
   flags.
 
@@ -245,7 +244,7 @@ nwrap.lib.buildSandbox {
 ```
 
 If you upgrade `nwrap`, rebuild the profile with the matching `lib.buildSandbox`.
-Older profiles without `check-nix-and-exec` are rejected before launch.
+Older profiles without `enter` and `check-nix-and-exec` are rejected before launch.
 
 Keep a GC root for the built profile, then create
 `$XDG_CONFIG_HOME/nwrap/config.json` (default `~/.config/nwrap/config.json`) or

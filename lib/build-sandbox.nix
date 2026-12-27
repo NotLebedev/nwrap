@@ -137,14 +137,30 @@ let
       *) refuse 'the local Nix daemon did not report whether this user is trusted' ;;
     esac
   '';
-  # Starts as root and leaves as the invoking user: the payload must never hold
-  # capabilities, and must not be able to undo what activation did.
-  entry = pkgs.writeShellScript "nwrap-entry" ''
+  # Start as namespace root after Bubblewrap sets up the mounts. Give the user
+  # ownership of the private home directories listed before `--`, and run
+  # activation without capabilities. Then switch to the user's UID/GID for
+  # the Nix trust check and payload.
+  enter = pkgs.writeShellScript "nwrap-enter" ''
     set -euo pipefail
     profile=$(cd "$(dirname "$0")" && pwd -P)
     uid=$NWRAP_UID
     gid=$NWRAP_GID
     home=$HOME
+
+    # The launcher skips directories hidden by later binds. Before chowning
+    # each remaining directory, check that it still lives on the root tmpfs.
+    root_dev=$(${lib.getExe' pkgs.coreutils-full "stat"} -c %d /)
+    while [ "$1" != -- ]; do
+      if [ ! -d "$1" ] || [ -L "$1" ] ||
+         [ "$(${lib.getExe' pkgs.coreutils-full "stat"} -c %d -- "$1")" != "$root_dev" ]; then
+        printf 'nwrap: not a private home directory: %s\n' "$1" >&2
+        exit 1
+      fi
+      ${lib.getExe' pkgs.coreutils-full "chown"} --no-dereference -- "$uid:$gid" "$1"
+      shift
+    done
+    shift
 
     # Activation runs with a fixed environment and no capabilities at all, so a
     # repository's configuration cannot steer it or bypass file permissions.
@@ -193,7 +209,7 @@ let
         exit 1
       fi
       install -m755 ${activate} "$out/activate"
-      install -m755 ${entry} "$out/entry"
+      install -m755 ${enter} "$out/enter"
       install -m755 ${checkNixAndExec} "$out/check-nix-and-exec"
       ln -sf ${shellExe} "$out/shell"
       printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"

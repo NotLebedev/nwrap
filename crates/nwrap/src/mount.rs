@@ -10,14 +10,17 @@
 //! job).
 
 use std::fs;
+use std::os::fd::RawFd;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     ReadWrite,
     ReadOnly,
+    OptionalReadOnly,
+    OptionalDevice,
 }
 
 /// A parsed bind mount.
@@ -48,177 +51,344 @@ fn parse_container_path(container: &str, spec: &str) -> Result<PathBuf> {
     if container.is_empty() {
         bail!("empty container path in mount spec ({spec})");
     }
-    if !container.starts_with('/') {
+    let path = Path::new(container);
+    if !path.is_absolute() {
         bail!("non-absolute container path in mount spec ({spec})");
     }
-    let path = Path::new(container);
-    if path.components().any(|c| c == Component::ParentDir) {
-        bail!("container path in mount spec ({spec}) may not contain `..`");
-    }
+    ensure!(
+        !path.components().any(|c| c == Component::ParentDir),
+        "container path in mount spec ({spec}) may not contain `..`"
+    );
     Ok(path.to_path_buf())
 }
 
 pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
     let spec = spec.trim();
-    if spec.is_empty() {
-        bail!("empty mount spec");
-    }
-    let parts: Vec<&str> = spec.split(':').collect();
-    let (body, mode) = match parts.split_last() {
-        Some((last, rest)) if matches!(*last, "ro" | "rw") => {
-            if rest.is_empty() {
-                bail!("mount spec ({spec}) has a mode but no path");
-            }
-            let mode = if *last == "ro" {
-                Mode::ReadOnly
-            } else {
-                Mode::ReadWrite
-            };
-            (rest, mode)
-        }
-        _ => (parts.as_slice(), Mode::ReadWrite),
+    ensure!(!spec.is_empty(), "empty mount spec");
+    let parts: Vec<_> = spec.split(':').collect();
+    let (body, mode) = if let Some(body) = parts.strip_suffix(&["ro"]) {
+        (body, Mode::ReadOnly)
+    } else {
+        let body = parts.strip_suffix(&["rw"]).unwrap_or(&parts);
+        (body, Mode::ReadWrite)
     };
-
-    match body {
+    let (host, container) = match body {
+        [] => bail!("mount spec ({spec}) has a mode but no path"),
         [container] => {
             let container = parse_container_path(container, spec)?;
-            Ok(Mount {
-                host: container.clone(),
-                container,
-                mode,
-            })
+            (container.clone(), container)
         }
         [host, container] => {
-            if host.is_empty() {
-                bail!("empty host path in mount spec ({spec})");
-            }
+            ensure!(!host.is_empty(), "empty host path in mount spec ({spec})");
             let host = resolve_host(host, spec, relative_base)?;
-            let container = parse_container_path(container, spec)?;
-            Ok(Mount {
-                host,
-                container,
-                mode,
-            })
+            (host, parse_container_path(container, spec)?)
         }
         _ => bail!(
             "mount spec ({spec}) has too many ':' separators; container paths may not contain ':'"
         ),
+    };
+    Ok(Mount {
+        host,
+        container,
+        mode,
+    })
+}
+
+pub const NIX_DAEMON_DIR: &str = "/nix/var/nix/daemon-socket";
+pub const PROFILE: &str = "/run/nwrap/profile";
+pub const HELPER_PATH: &str = "/run/nwrap/helper";
+pub const SHIM_DIR: &str = "/run/nwrap/bin";
+const SHIM_PATH: &str = "/run/nwrap/shim";
+
+pub struct Layout {
+    pub sandbox_base: PathBuf,
+    pub home: PathBuf,
+    pub workspace: PathBuf,
+    pub workspace_target: PathBuf,
+}
+
+/// Keep the original path only for workspaces strictly below home.
+pub fn workspace_target(workspace: &Path, home: &Path) -> PathBuf {
+    if workspace != home && workspace.starts_with(home) {
+        workspace.to_path_buf()
+    } else {
+        PathBuf::from("/workspace")
     }
 }
 
-struct MountBase {
-    container: PathBuf,
-    host: PathBuf,
-    disposable: bool,
+pub struct Directory {
+    pub target: PathBuf,
+    pub permissions: u16,
 }
 
-/// Verify that all host mount sources exist, create missing mount-point stubs
-/// inside the disposable `sandbox_home`, and require existing matching mount
-/// points when nesting inside real host mounts (`workspace` or earlier mounts).
-///
-/// Bubblewrap runs as container root (mapped to a subordinate ID), so letting
-/// it create mount points would leave subordinate-UID-owned leftovers that the
-/// invoking user cannot remove. Because `nwrap` never creates files or
-/// directories outside its disposable home, nesting inside a real host mount
-/// only works when the target path already exists with the same kind (directory
-/// or file).
-pub fn prepare(
-    mounts: &[Mount],
-    home: &Path,
-    sandbox_home: &Path,
-    workspace: &Path,
-    workspace_target: &Path,
-) -> Result<()> {
-    let mut bases = vec![
-        MountBase {
-            container: home.to_path_buf(),
-            host: sandbox_home.to_path_buf(),
-            disposable: true,
-        },
-        MountBase {
-            container: workspace_target.to_path_buf(),
-            host: workspace.to_path_buf(),
-            disposable: false,
-        },
-    ];
+impl Directory {
+    fn new(target: impl Into<PathBuf>, permissions: u16) -> Self {
+        Self {
+            target: target.into(),
+            permissions,
+        }
+    }
+}
 
-    if let Ok(relative) = workspace_target.strip_prefix(home)
-        && !relative.as_os_str().is_empty()
-    {
-        create_disposable_mountpoint(&sandbox_home.join(relative), true)?;
+pub enum Step {
+    Tmpfs(Directory),
+    Proc,
+    Dev,
+    Dir(Directory),
+    Bind(Mount),
+    Data {
+        fd: RawFd,
+        target: &'static Path,
+    },
+    Symlink {
+        link_to: &'static Path,
+        link_path: &'static Path,
+    },
+}
+
+impl Step {
+    fn target(&self) -> &Path {
+        match self {
+            Self::Bind(mount) => &mount.container,
+            Self::Dir(dir) | Self::Tmpfs(dir) => &dir.target,
+            Self::Data { target, .. } => target,
+            Self::Symlink { link_path, .. } => link_path,
+            Self::Proc => Path::new("/proc"),
+            Self::Dev => Path::new("/dev"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Plan {
+    steps: Vec<Step>,
+}
+
+impl Plan {
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
     }
 
-    for mount in mounts {
-        let src_meta = fs::metadata(&mount.host)
-            .with_context(|| format!("mount source is not accessible: {}", mount.host.display()))?;
+    /// Transfer only directories we created on the root tmpfs under HOME.
+    /// A later bind over a directory or its parent hides it.
+    pub fn home_dirs<'a>(&'a self, home: &'a Path) -> impl Iterator<Item = &'a Path> {
+        self.steps.iter().enumerate().filter_map(move |(i, step)| {
+            let target = match step {
+                Step::Dir(dir) if dir.target.starts_with(home) => &dir.target,
+                _ => return None,
+            };
+            let covered = self.steps[i + 1..].iter().any(
+                |later| matches!(later, Step::Bind(mount) if target.starts_with(&mount.container)),
+            );
+            (!covered).then_some(target.as_path())
+        })
+    }
 
-        if let Some(base) = bases
-            .iter()
-            .filter(|base| mount.container.starts_with(&base.container))
-            .max_by_key(|base| base.container.components().count())
-        {
-            let relative = mount
-                .container
-                .strip_prefix(&base.container)
-                .unwrap_or(Path::new(""));
-            let dest = base.host.join(relative);
-            if base.disposable && !relative.as_os_str().is_empty() {
-                create_disposable_mountpoint(&dest, src_meta.is_dir())?;
-            } else {
-                let dest_meta = fs::metadata(&dest).with_context(|| {
-                    format!(
-                        "mount destination {} does not exist inside mounted host path {}",
-                        mount.container.display(),
-                        base.container.display()
-                    )
-                })?;
-                if dest_meta.is_dir() != src_meta.is_dir() {
-                    bail!(
-                        "mount source {} and destination {} must both be directories or both be files",
-                        mount.host.display(),
-                        mount.container.display()
-                    );
-                }
+    fn has_target(&self, target: &Path) -> bool {
+        self.steps.iter().any(|step| step.target() == target)
+    }
+
+    fn dir(&mut self, target: impl AsRef<Path>, permissions: u16) {
+        let target = target.as_ref();
+        if !self.has_target(target) {
+            let dir = Directory::new(target, permissions);
+            self.steps.push(Step::Dir(dir));
+        }
+    }
+
+    fn dirs(&mut self, paths: impl IntoIterator<Item = impl AsRef<Path>>) {
+        for path in paths {
+            self.dir(path, 0o755);
+        }
+    }
+
+    fn ancestors(&mut self, path: &Path) {
+        let parents: Vec<_> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != Path::new("/"))
+            .collect();
+        self.dirs(parents.into_iter().rev());
+    }
+
+    fn bind(&mut self, mount: Mount) -> Result<()> {
+        // Decide whether an optional bind is present before validating any
+        // later destinations that might depend on it.
+        let source = match fs::metadata(&mount.host) {
+            Err(error)
+                if matches!(mount.mode, Mode::OptionalReadOnly | Mode::OptionalDevice)
+                    && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
+            result => result.with_context(|| {
+                format!("mount source is not accessible: {}", mount.host.display())
+            })?,
+        };
+        // A later bind can hide an earlier one, even if the earlier one is deeper.
+        let parent = self.steps.iter().rev().find(|step| {
+            !matches!(step, Step::Dir(_)) && mount.container.starts_with(step.target())
+        });
+        match parent {
+            Some(Step::Bind(base)) => check_nested_target(&mount, base, source.is_dir())?,
+            Some(Step::Symlink { .. } | Step::Data { .. }) => bail!(
+                "mount destination {} overlaps a sandbox setup file",
+                mount.container.display()
+            ),
+            _ => {
+                ensure!(
+                    source.is_dir() || !self.has_target(&mount.container),
+                    "mount destination {} is already a directory",
+                    mount.container.display()
+                );
+                self.ancestors(&mount.container);
             }
         }
-
-        // A later outer mount hides both its predecessors and any nested mounts.
-        bases.retain(|base| !base.container.starts_with(&mount.container));
-        bases.push(MountBase {
-            container: mount.container.clone(),
-            host: mount.host.clone(),
-            disposable: false,
-        });
+        self.steps.push(Step::Bind(mount));
+        Ok(())
     }
+}
 
+fn validate_targets(mounts: &[Mount], layout: &Layout, containers: bool) -> Result<()> {
+    let always_reserved = [PROFILE, "/nix/store", NIX_DAEMON_DIR];
+    let container_reserved = ["/etc/subuid", "/etc/subgid", "/proc", "/run/nwrap"];
+    for target in [&layout.home, &layout.workspace_target]
+        .into_iter()
+        .chain(mounts.iter().map(|mount| &mount.container))
+    {
+        ensure!(
+            !target.components().any(|part| part == Component::ParentDir),
+            "container mount destination {} may not contain `..`",
+            target.display()
+        );
+        for reserved in always_reserved
+            .into_iter()
+            .chain(container_reserved.into_iter().filter(|_| containers))
+            .map(Path::new)
+        {
+            ensure!(
+                !target.starts_with(reserved) && !reserved.starts_with(target),
+                "container mount destination {} overlaps reserved path {}",
+                target.display(),
+                reserved.display()
+            );
+        }
+    }
     Ok(())
 }
 
-fn create_disposable_mountpoint(host: &Path, is_dir: bool) -> Result<()> {
-    if let Ok(meta) = fs::metadata(host) {
-        if meta.is_dir() != is_dir {
-            bail!(
-                "mount destination {} already exists with a different file type",
-                host.display()
-            );
-        }
-        return Ok(());
-    }
-    let result = if is_dir {
-        fs::create_dir_all(host)
-    } else {
-        host.parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(host)
-                    .map(|_| ())
-            })
+pub fn plan(mounts: &[Mount], layout: &Layout, containers: bool) -> Result<Plan> {
+    validate_targets(mounts, layout, containers)?;
+
+    let mut plan = Plan {
+        steps: vec![
+            Step::Tmpfs(Directory::new("/", 0o755)),
+            Step::Proc,
+            Step::Dev,
+        ],
     };
-    result.with_context(|| format!("cannot create mount destination {}", host.display()))
+    plan.dir("/tmp", 0o1777);
+    plan.dirs(["/bin", "/usr", "/usr/bin", "/etc", "/run", "/run/nwrap"]);
+    plan.dirs(["/nix", "/nix/var", "/nix/var/nix"]);
+    if containers {
+        plan.dir("/dev/net", 0o755);
+        plan.steps
+            .push(Step::Tmpfs(Directory::new("/dev/shm", 0o1777)));
+        plan.dirs([SHIM_DIR, "/sys", "/sys/fs", "/var"]);
+        plan.dir("/var/tmp", 0o1777);
+    }
+
+    for path in ["/nix/store", NIX_DAEMON_DIR] {
+        plan.bind(bind(path, path, Mode::ReadOnly))?;
+    }
+    plan.bind(bind(&layout.sandbox_base, PROFILE, Mode::ReadOnly))?;
+    if containers {
+        for (fd, target) in [(3, HELPER_PATH), (4, SHIM_PATH)] {
+            plan.steps.push(Step::Data {
+                fd,
+                target: Path::new(target),
+            });
+        }
+        for (path, mode) in [
+            ("/sys/fs/cgroup", Mode::OptionalReadOnly),
+            ("/dev/net/tun", Mode::OptionalDevice),
+        ] {
+            plan.bind(bind(path, path, mode))?;
+        }
+    }
+    for (link_to, link_path) in [
+        ("/run/nwrap/profile/bin/sh", "/bin/sh"),
+        ("/run/nwrap/profile/bin/env", "/usr/bin/env"),
+    ] {
+        plan.steps.push(Step::Symlink {
+            link_to: Path::new(link_to),
+            link_path: Path::new(link_path),
+        });
+    }
+    for path in ["/etc/hosts", "/etc/resolv.conf"] {
+        plan.bind(bind(path, path, Mode::OptionalReadOnly))?;
+    }
+
+    // Skip the root tmpfs itself: HOME must live on it, not on another mount.
+    let overlaps_home = plan.steps.iter().skip(1).any(|step| {
+        step.target().starts_with(&layout.home)
+            || !matches!(step, Step::Dir(_)) && layout.home.starts_with(step.target())
+    });
+    ensure!(
+        !overlaps_home,
+        "HOME {} overlaps the sandbox's system directories",
+        layout.home.display()
+    );
+    plan.ancestors(&layout.home);
+    plan.dir(&layout.home, 0o700);
+    plan.bind(bind(
+        &layout.workspace,
+        &layout.workspace_target,
+        Mode::ReadWrite,
+    ))?;
+    for mount in mounts {
+        plan.bind(mount.clone())?;
+    }
+    Ok(plan)
+}
+
+fn bind(host: impl Into<PathBuf>, container: impl Into<PathBuf>, mode: Mode) -> Mount {
+    Mount {
+        host: host.into(),
+        container: container.into(),
+        mode,
+    }
+}
+
+fn check_nested_target(mount: &Mount, base: &Mount, is_dir: bool) -> Result<()> {
+    let relative = mount.container.strip_prefix(&base.container)?;
+    let mut path = base.host.clone();
+    let missing = || {
+        format!(
+            "mount destination {} does not exist inside mounted host path {}",
+            mount.container.display(),
+            base.container.display()
+        )
+    };
+    let mut meta = fs::metadata(&path).with_context(missing)?;
+    for part in relative {
+        path.push(part);
+        meta = fs::symlink_metadata(&path).with_context(missing)?;
+        // A symlink can resolve differently inside the sandbox than on the host.
+        ensure!(
+            !meta.is_symlink(),
+            "mount destination {} crosses a symlink inside mounted host path {}",
+            mount.container.display(),
+            base.container.display()
+        );
+    }
+    ensure!(
+        meta.is_dir() == is_dir,
+        "mount source {} and destination {} must both be directories or both be files",
+        mount.host.display(),
+        mount.container.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -226,14 +396,6 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-
-    fn bind(host: &str, container: &str, mode: Mode) -> Mount {
-        Mount {
-            host: PathBuf::from(host),
-            container: PathBuf::from(container),
-            mode,
-        }
-    }
 
     fn assert_err<T: std::fmt::Debug>(result: &Result<T>, needle: &str) {
         assert!(
@@ -297,144 +459,139 @@ mod tests {
     }
 
     #[test]
-    fn prepare_fails_when_host_source_is_missing() {
-        let root = tempfile::tempdir().unwrap();
-        let sandbox_home = root.path().join("home");
-        let workspace = root.path().join("work");
-        fs::create_dir_all(&sandbox_home).unwrap();
-        fs::create_dir_all(&workspace).unwrap();
-
-        let mounts = [Mount {
-            host: root.path().join("missing"),
-            container: PathBuf::from("/data"),
-            mode: Mode::ReadWrite,
-        }];
-        let err = prepare(
-            &mounts,
-            Path::new("/home/u"),
-            &sandbox_home,
-            &workspace,
-            Path::new("/workspace"),
-        );
-        assert_err(&err, "mount source is not accessible");
-        assert!(!root.path().join("missing").exists());
+    fn workspace_path_is_preserved_only_below_home() {
+        let home = Path::new("/home/u");
+        let inside = Path::new("/home/u/project");
+        assert_eq!(workspace_target(inside, home), inside);
+        for path in ["/home/u", "/srv/project", "/home/user/project"] {
+            assert_eq!(
+                workspace_target(Path::new(path), home),
+                Path::new("/workspace")
+            );
+        }
     }
 
     #[test]
-    fn prepare_creates_stubs_in_disposable_home() {
-        let root = tempfile::tempdir().unwrap();
-        let sandbox_home = root.path().join("home");
-        let workspace = root.path().join("work");
-        let dir_src = root.path().join("dir_src");
-        let file_src = root.path().join("file_src");
-        for dir in [&sandbox_home, &workspace, &dir_src] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        fs::write(&file_src, "hello").unwrap();
-
-        let mounts = [
-            Mount {
-                host: dir_src,
-                container: PathBuf::from("/home/u/nested/dir"),
-                mode: Mode::ReadWrite,
-            },
-            Mount {
-                host: file_src,
-                container: PathBuf::from("/home/u/nested/file"),
-                mode: Mode::ReadOnly,
-            },
-        ];
-        prepare(
-            &mounts,
-            Path::new("/home/u"),
-            &sandbox_home,
-            &workspace,
-            Path::new("/home/u/projects/demo"),
-        )
-        .unwrap();
-        assert!(sandbox_home.join("projects/demo").is_dir());
-        assert!(sandbox_home.join("nested/dir").is_dir());
-        assert!(sandbox_home.join("nested/file").is_file());
-    }
-
-    #[test]
-    fn prepare_allows_shadowing_existing_host_targets_only() {
-        let root = tempfile::tempdir().unwrap();
-        let sandbox_home = root.path().join("home");
-        let workspace = root.path().join("work");
-        let dir_src = root.path().join("dir_src");
-        let file_src = root.path().join("file_src");
-        let outer = root.path().join("outer");
-        for dir in [&sandbox_home, &workspace, &dir_src, &outer] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        fs::create_dir_all(outer.join("existing_dir")).unwrap();
-        fs::write(outer.join("existing_file"), "old").unwrap();
-        fs::write(&file_src, "new").unwrap();
-
-        let run = |mounts: &[Mount]| {
-            prepare(
-                mounts,
-                Path::new("/home/u"),
-                &sandbox_home,
-                &workspace,
-                Path::new("/workspace"),
-            )
+    fn mounts_cannot_cover_reserved_paths() {
+        let layout = Layout {
+            sandbox_base: PathBuf::from("/base"),
+            home: PathBuf::from("/home/u"),
+            workspace: PathBuf::from("/work"),
+            workspace_target: PathBuf::from("/workspace"),
         };
+        for (target, base_allowed, containers_allowed) in [
+            ("/nix", false, false),
+            ("/nix/store/dependency", false, false),
+            ("/nix/var/nix/daemon-socket/socket", false, false),
+            ("/run", false, false),
+            ("/run/nwrap/profile/check-nix-and-exec", false, false),
+            ("/etc/containers", true, true),
+            ("/etc", true, false),
+            ("/etc/subuid", true, false),
+            ("/proc", true, false),
+            ("/run/nwrap/bin", true, false),
+        ] {
+            let mounts = [bind("/source", target, Mode::ReadWrite)];
+            assert_eq!(
+                validate_targets(&mounts, &layout, false).is_ok(),
+                base_allowed
+            );
+            assert_eq!(
+                validate_targets(&mounts, &layout, true).is_ok(),
+                containers_allowed
+            );
+        }
+    }
 
-        // Existing targets inside a real host mount (even :ro) may be shadowed.
-        run(&[
-            Mount {
-                host: outer.clone(),
-                container: PathBuf::from("/outer"),
-                mode: Mode::ReadOnly,
-            },
-            Mount {
-                host: dir_src.clone(),
-                container: PathBuf::from("/outer/existing_dir"),
-                mode: Mode::ReadWrite,
-            },
-            Mount {
-                host: file_src.clone(),
-                container: PathBuf::from("/outer/existing_file"),
-                mode: Mode::ReadWrite,
-            },
-        ])
-        .unwrap();
+    #[test]
+    fn nested_bind_checks_the_visible_host_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let child = root.path().join("child");
+        let replacement = root.path().join("replacement");
+        for path in [
+            parent.join("nested"),
+            child.join("target"),
+            replacement.join("nested"),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let file = root.path().join("file");
+        fs::write(&file, "content").unwrap();
+        std::os::unix::fs::symlink("target", child.join("alias")).unwrap();
 
-        // Missing target inside a real host mount fails without mutating the host.
+        let mut plan = Plan::default();
+        plan.bind(bind(parent, "/outer", Mode::ReadOnly)).unwrap();
+        plan.bind(bind(&child, "/outer/nested", Mode::ReadWrite))
+            .unwrap();
+        plan.bind(bind(&child, "/outer/nested/target", Mode::ReadOnly))
+            .unwrap();
         assert_err(
-            &run(&[
-                Mount {
-                    host: outer.clone(),
-                    container: PathBuf::from("/outer"),
-                    mode: Mode::ReadWrite,
-                },
-                Mount {
-                    host: dir_src,
-                    container: PathBuf::from("/outer/missing"),
-                    mode: Mode::ReadWrite,
-                },
-            ]),
+            &plan.bind(bind(&file, "/outer/nested/target", Mode::ReadWrite)),
+            "both be directories or both be files",
+        );
+        assert_err(
+            &plan.bind(bind(&child, "/outer/nested/alias", Mode::ReadWrite)),
+            "crosses a symlink",
+        );
+        assert_err(
+            &plan.bind(bind(
+                root.path().join("missing"),
+                "/unused",
+                Mode::ReadWrite,
+            )),
+            "mount source is not accessible",
+        );
+
+        // The last outer bind hides both nested binds; their targets must not
+        // be used to validate the next destination.
+        plan.bind(bind(&replacement, "/outer", Mode::ReadWrite))
+            .unwrap();
+        assert_err(
+            &plan.bind(bind(&child, "/outer/nested/target", Mode::ReadWrite)),
             "does not exist inside mounted host path",
         );
-        assert!(!outer.join("missing").exists());
+        assert!(!replacement.join("nested/target").exists());
+    }
 
-        // File/directory type mismatch when shadowing fails.
-        assert_err(
-            &run(&[
-                Mount {
-                    host: outer,
-                    container: PathBuf::from("/outer"),
-                    mode: Mode::ReadWrite,
-                },
-                Mount {
-                    host: file_src,
-                    container: PathBuf::from("/outer/existing_dir"),
-                    mode: Mode::ReadWrite,
-                },
-            ]),
-            "both be directories or both be files",
+    #[test]
+    fn missing_optional_bind_does_not_cover_later_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = Plan::default();
+        plan.bind(bind(
+            root.path().join("missing"),
+            "/outer",
+            Mode::OptionalReadOnly,
+        ))
+        .unwrap();
+        plan.bind(bind(root.path(), "/outer/child", Mode::ReadWrite))
+            .unwrap();
+        assert_eq!(
+            plan.home_dirs(Path::new("/outer")).collect::<Vec<_>>(),
+            [Path::new("/outer")]
+        );
+    }
+
+    #[test]
+    fn home_dirs_exclude_covered_paths_and_host_targets() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("inside")).unwrap();
+        let mut plan = Plan::default();
+        let home = Path::new("/home/u");
+        plan.dir(home, 0o700);
+        plan.bind(bind(
+            root.path(),
+            home.join("shadowed/inside"),
+            Mode::ReadOnly,
+        ))
+        .unwrap();
+        plan.bind(bind(root.path(), home.join("shadowed"), Mode::ReadOnly))
+            .unwrap();
+        plan.bind(bind(root.path(), home.join("kept/inside"), Mode::ReadOnly))
+            .unwrap();
+        assert_eq!(
+            plan.home_dirs(home).collect::<Vec<_>>(),
+            [home, Path::new("/home/u/kept")]
         );
     }
 }

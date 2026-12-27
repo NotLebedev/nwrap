@@ -12,11 +12,12 @@ clap.workspace = true
 glob.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-signal-hook.workspace = true
-tempfile.workspace = true
 uzers.workspace = true
 which.workspace = true
 xdg.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
