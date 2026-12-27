@@ -52,6 +52,7 @@ programs.nwrap = {
     curl
     helix
   ];
+  trustedDirectories = [ "${config.home.homeDirectory}/src/*" ];
   mounts = [
     "${config.home.homeDirectory}/.pi"
     "${config.xdg.configHome}/helix"
@@ -63,10 +64,38 @@ programs.nwrap = {
 };
 ```
 
-Because `nwrap` mounts your working directory at its real host path whenever it
-is strictly inside `$HOME`, mounting `${config.xdg.dataHome}/direnv` lets
-`direnv` preserve its allowlist inside the sandbox without re-approving
-projects.
+## Automatic workspace mount
+
+`nwrap` mounts your current directory read-write. It only starts if the
+resolved path matches a pattern in `programs.nwrap.trustedDirectories` (JSON:
+`trusted_directories`), or you pass `--allow-untrusted-workspace`. An empty or
+missing list means you need the flag every time.
+
+| Pattern | Where you can run `nwrap` |
+| --- | --- |
+| `/home/alice/src/demo` | Only in `demo` itself. |
+| `/home/alice/src/*` | In a direct child of `src`, such as `src/demo`, but not in `src/demo/subdir`. |
+| `/home/alice/src/**` | At any depth below `src`, including `src/demo/subdir`. |
+
+Neither wildcard example allows starting in `src` itself. To allow that too,
+add `/home/alice/src` as a separate entry.
+
+Patterns must be absolute and are case-sensitive. If you enter a directory
+through a symlink, nwrap matches the real path. JSON does not expand `~` or
+environment variables. Invalid patterns are config errors; see the
+[glob syntax reference](https://docs.rs/glob/latest/glob/struct.Pattern.html).
+
+The patterns control where you can start nwrap, not which files it shares.
+Starting in `src/demo` shares the whole `demo` directory, including its
+subdirectories. Keep the list limited to directories you intend to share.
+
+For a one-off run, use `nwrap --allow-untrusted-workspace -- <command>`.
+This does not change your config or skip host checks. Explicit mounts are not
+checked against this list.
+
+If the workspace is a subdirectory of `$HOME`, nwrap mounts it at its original
+path. This lets `direnv` reuse its allowlist if you explicitly mount
+`${config.xdg.dataHome}/direnv`.
 
 ## Bind mount rules
 
@@ -197,7 +226,7 @@ enabled (config `"containers": true` or `--containers`), it is
 | Code  | Meaning                                                           |
 | ----- | ----------------------------------------------------------------- |
 | `0`   | Command exited cleanly                                            |
-| `1`   | Usage, config, mount, user-namespace, or I/O error                |
+| `1`   | Usage, config, workspace, mount, user-namespace, or I/O error      |
 | `2`   | Host preflight or Nix daemon trust check refused to launch         |
 | `66`  | Sandbox activation script failed                                  |
 | other | Exit status of the command (`128 + signal` if killed by a signal) |
@@ -226,6 +255,7 @@ pass `--config <PATH>`:
 {
   "base": "/nix/store/…-nwrap-sandbox-base",
   "containers": false,
+  "trusted_directories": ["/home/alice/src/*"],
   "mounts": [
     "/home/alice/.pi",
     "/srv/cache:/cache:ro"

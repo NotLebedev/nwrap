@@ -15,7 +15,7 @@ launcher or populated during activation.
 | `/proc` | procfs | — | launcher |
 | `/dev` | devtmpfs | — | launcher |
 | `/tmp` | directory in root tmpfs (`1777`) | rw | launcher |
-| `/workspace` *(or host path when strictly below `$HOME`)* | current directory | rw | launcher |
+| `/workspace` *(or host path when strictly below `$HOME`)* | current directory, after the trusted-directory check | rw | launcher |
 | host `$HOME` path | fresh host temp dir (deleted on exit) | rw | launcher |
 | `/nix/store` | host Nix store | ro | launcher |
 | `/nix/var/nix/daemon-socket` | host Nix daemon socket | ro | launcher |

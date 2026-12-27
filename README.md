@@ -74,6 +74,7 @@ and keeps the base profile rooted against Nix garbage collection.
               jq
               neovim
             ];
+            trustedDirectories = [ "${config.home.homeDirectory}/src/*" ];
             mounts = [
               # Same path on host and in sandbox (rw by default)
               "${config.home.homeDirectory}/.pi"
@@ -92,7 +93,9 @@ and keeps the base profile rooted against Nix garbage collection.
 
 ## Usage
 
-Run `nwrap` from inside your project directory:
+Run `nwrap` from inside your project directory. It must match a configured
+[`trustedDirectories` pattern](docs/configuration.md#automatic-workspace-mount),
+or you can use `--allow-untrusted-workspace` to share it for one run.
 
 ```sh
 # Start the configured interactive shell
@@ -113,6 +116,7 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 
 | Flag | Description |
 |---|---|
+| `--allow-untrusted-workspace` | Mount the resolved working directory read-write for this run even if it is not in the trusted list. |
 | `-m`, `--mount <SPEC>` | Extra bind mount (repeatable). Forms: `HOST:CONTAINER[:ro\|rw]` or `CONTAINER[:ro\|rw]` (same path on host and in sandbox). Default mode is `rw`. |
 | `-e`, `--env <KEY=VALUE>` | Extra environment variable (repeatable). Overrides configured values; names reserved by the base profile are rejected. |
 | `--containers` | Enable rootless container runtime support for this run (overrides `containers` in config; helper/shim binaries, filtered subordinate IDs, and container mounts). |
@@ -127,6 +131,7 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 | `programs.nwrap.enable` | bool | `false` | Enable `nwrap` and generate its config. |
 | `programs.nwrap.packages` | list of packages | `[ ]` | Extra packages installed into the sandbox base profile (may include `activation` scripts). |
 | `programs.nwrap.interactiveShell` | package | `pkgs.bashInteractive` | Shell started when `nwrap` is invoked without a command. |
+| `programs.nwrap.trustedDirectories` | list of strings | `[ ]` | Absolute glob patterns allowing the automatic read-write bind of the working directory. |
 | `programs.nwrap.mounts` | list of strings | `[ ]` | Default bind mounts applied on every run (before CLI `--mount` flags). |
 | `programs.nwrap.containers` | bool | `false` | Enable rootless container runtime support by default. CLI `--containers`/`--no-containers` overrides. |
 | `programs.nwrap.env` | attrset of strings | `{ }` | Default environment variables set inside the sandbox (CLI `--env` overrides). |
@@ -164,10 +169,10 @@ trade-offs.
 - **Empty tmpfs root**: `bwrap` starts from a fresh tmpfs `/` with `/proc`,
   `/dev`, `/tmp`, `/etc` (with host `/etc/hosts` and `/etc/resolv.conf` plus CA
   certs from the profile), and `/run/nwrap/profile`.
-- **Workspace & disposable home**: your current directory is bind-mounted
-  read-write (at its real path if strictly inside `$HOME`, otherwise at
-  `/workspace`). `$HOME` is backed by a fresh temporary directory deleted when
-  `nwrap` exits.
+- **Workspace & disposable home**: the working directory is bind-mounted
+  read-write after the trusted-directory check (at its real path if strictly
+  inside `$HOME`, otherwise at `/workspace`). `$HOME` is backed by a fresh
+  temporary directory deleted when `nwrap` exits.
 - **Shared Nix**: `/nix/store` and `/nix/var/nix/daemon-socket` are mounted
   read-only and `NIX_REMOTE=daemon` is set. Base tools live in
   `/run/nwrap/profile/bin` (with `/bin/sh` and `/usr/bin/env` symlinks).

@@ -58,6 +58,36 @@ fn unknown_config_keys_are_rejected() {
     );
 }
 
+#[test]
+fn invalid_trusted_directories_are_config_errors_even_with_override() {
+    let dir = tempdir().expect("temp dir");
+    let config = dir.path().join("config.json");
+    for (pattern, reason) in [
+        ("relative/*", "must be absolute"),
+        ("/bad[", "invalid trusted_directories pattern"),
+    ] {
+        fs::write(
+            &config,
+            serde_json::json!({"base": "/nix/store/base", "trusted_directories": [pattern]})
+                .to_string(),
+        )
+        .expect("write config");
+        let out = Command::new(bin_path())
+            .args([
+                "--config",
+                path_str(&config),
+                "--allow-untrusted-workspace",
+                "--",
+                "true",
+            ])
+            .output()
+            .expect("run nwrap");
+        assert_exit(&out, 1);
+        let err = stderr(&out);
+        assert!(err.contains(reason) && err.contains(pattern), "{err}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Base profile and activation
 // ---------------------------------------------------------------------------
@@ -106,6 +136,7 @@ fn nix_trust_preflight_gates_payload() {
         for mode in ["--no-containers", "--containers"] {
             let out = run.nwrap(&[
                 mode,
+                "--allow-untrusted-workspace",
                 "--config",
                 path_str(&config),
                 "--",
@@ -364,17 +395,14 @@ fn mount_flag_adds_a_read_write_mount() {
     fs::write(host.path().join("input.txt"), "from the host").expect("write the input file");
     let mount = format!("{}:/data", host.path().display());
 
-    let out = run.nwrap_in(
-        repo(),
-        &[
-            "--mount",
-            &mount,
-            "--",
-            "sh",
-            "-c",
-            "cat /data/input.txt; echo created > /data/output.txt",
-        ],
-    );
+    let out = run.nwrap(&[
+        "--mount",
+        &mount,
+        "--",
+        "sh",
+        "-c",
+        "cat /data/input.txt; echo created > /data/output.txt",
+    ]);
 
     assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from the host");
@@ -587,6 +615,7 @@ fn config_flag_uses_the_given_file() {
     .expect("write the config");
 
     let out = run.nwrap(&[
+        "--allow-untrusted-workspace",
         "--config",
         path_str(&config),
         "--",
@@ -614,6 +643,7 @@ fn user_config_is_discovered() {
         run.workspace.path(),
         run.tmp.path(),
         &[
+            "--allow-untrusted-workspace",
             "--",
             "sh",
             "-c",
@@ -650,6 +680,73 @@ fn config_rejects_base_reserved_environment() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn automatic_workspace_bind_requires_trust() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let root = run
+        .workspace
+        .path()
+        .canonicalize()
+        .expect("resolved test root");
+    let projects = root.join("src");
+    let project = projects.join("demo");
+    let child = project.join("subdir");
+    let outside = root.join("outside");
+    let alias = projects.join("alias");
+    fs::create_dir_all(&child).expect("create project tree");
+    fs::create_dir(&outside).expect("create unlisted directory");
+    std::os::unix::fs::symlink(&outside, &alias).expect("link to unlisted directory");
+
+    let config = run.tmp.path().join("workspace.json");
+    let set_patterns = |patterns: &[String]| {
+        fs::write(
+            &config,
+            serde_json::json!({"base": run.sandbox.base, "trusted_directories": patterns})
+                .to_string(),
+        )
+        .expect("write config");
+    };
+    let launch = |cwd: &Path, allow: bool| {
+        let mut args = vec!["--config", path_str(&config)];
+        if allow {
+            args.push("--allow-untrusted-workspace");
+        }
+        args.extend(["--", "touch", "payload-ran"]);
+        run.nwrap_in(cwd, &args)
+    };
+    let assert_refused = |cwd: &Path, resolved: &Path| {
+        let out = launch(cwd, false);
+        assert_exit(&out, 1);
+        let err = stderr(&out);
+        assert!(err.contains(&format!("{resolved:?}")), "{err}");
+        assert!(err.contains("--allow-untrusted-workspace"), "{err}");
+        assert!(!resolved.join("payload-ran").exists());
+    };
+    let prefix = glob::Pattern::escape(path_str(&projects));
+    set_patterns(&[format!("{prefix}/*")]);
+    assert_exit(&launch(&project, false), 0);
+    assert!(project.join("payload-ran").is_file());
+    assert_refused(&root, &root);
+    assert_refused(&projects, &projects);
+    assert_refused(&child, &child);
+    assert_refused(&alias, &outside);
+
+    set_patterns(&[format!("{prefix}/**/*")]);
+    assert_exit(&launch(&child, false), 0);
+    assert!(child.join("payload-ran").is_file());
+
+    set_patterns(&[]);
+    assert_refused(&outside, &outside);
+    assert_exit(&launch(&outside, true), 0);
+    let marker = outside.join("payload-ran");
+    assert!(marker.is_file());
+    fs::remove_file(marker).expect("remove marker from the allowed run");
+    assert_refused(&outside, &outside);
 }
 
 // ---------------------------------------------------------------------------
@@ -734,7 +831,7 @@ fn sandbox_home_is_removed_after_the_run() {
 /// One shared sandbox: a private HOME holding a config that points at the
 /// fixture base profile.
 struct Sandbox {
-    _root: TempDir,
+    root: TempDir,
     home: PathBuf,
     base: PathBuf,
 }
@@ -747,16 +844,19 @@ impl Sandbox {
         let config = home.join(".config/nwrap/config.json");
         fs::create_dir_all(config.parent().expect("config parent"))
             .expect("create config directory");
-        fs::write(&config, format!(r#"{{"base": "{}"}}"#, base.display())).expect("write config");
+        let resolved = root.path().canonicalize().expect("resolved sandbox root");
+        let pattern = format!("{}/**/*", glob::Pattern::escape(path_str(&resolved)));
+        fs::write(
+            &config,
+            serde_json::json!({"base": base, "trusted_directories": [pattern]}).to_string(),
+        )
+        .expect("write config");
 
-        let sandbox = Self {
-            _root: root,
-            home,
-            base,
-        };
+        let sandbox = Self { root, home, base };
         let tmp = sandbox.home.join("warm-up");
         fs::create_dir_all(&tmp).expect("create the warm-up TMPDIR");
-        let warm_up = run_with_home(&sandbox.home, repo(), &tmp, &["--", "true"]);
+        let workspace = tempfile::tempdir_in(sandbox.root.path()).expect("warm-up workspace");
+        let warm_up = run_with_home(&sandbox.home, workspace.path(), &tmp, &["--", "true"]);
         assert!(
             warm_up.status.success(),
             "warm-up run failed: {}",
@@ -785,7 +885,7 @@ impl SandboxRun {
             sandbox,
             _guard: guard,
             tmp: tempdir().expect("temp dir"),
-            workspace: tempdir().expect("workspace"),
+            workspace: tempfile::tempdir_in(sandbox.root.path()).expect("workspace"),
         })
     }
 
@@ -832,6 +932,7 @@ fn build_fixture(output: &str) -> PathBuf {
 fn run_with_home(home: &Path, cwd: &Path, tmp: &Path, args: &[&str]) -> Output {
     Command::new(bin_path())
         .current_dir(cwd)
+        .env("PWD", cwd)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_CACHE_HOME", home.join(".cache"))

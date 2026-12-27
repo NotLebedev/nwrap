@@ -13,6 +13,9 @@ use clap::Parser as _;
     long_about = None
 )]
 pub struct Options {
+    /// Allow the automatic read-write bind of an unlisted working directory for this run
+    #[arg(long)]
+    pub allow_untrusted_workspace: bool,
     /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:ro|rw] to mount that
     /// host path at the same path inside the sandbox; repeatable
     #[arg(short = 'm', long = "mount", value_name = "SPEC")]
@@ -46,7 +49,7 @@ pub struct Options {
 
 /// Parse process arguments. On `--help`, `--version`, or usage errors, prints
 /// clap's message and returns the exit code to terminate with (0 for help and
-/// version, 1 for usage errors — 2 is reserved for a missing nix daemon).
+/// version, 1 for usage errors — 2 is reserved for host preflight failures).
 pub fn parse() -> Result<Options, ExitCode> {
     Options::try_parse().map_err(|error| {
         let code = u8::from(error.use_stderr());

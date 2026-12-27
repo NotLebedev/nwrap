@@ -17,6 +17,7 @@ let
   configData = {
     base = "${base}";
     containers = cfg.containers;
+    trusted_directories = cfg.trustedDirectories;
     inherit (cfg) mounts;
   }
   // lib.optionalAttrs (cfg.env != { }) {
@@ -43,6 +44,18 @@ in
       type = lib.types.package;
       default = pkgs.bashInteractive;
       description = "Interactive shell used when nwrap is run without a command.";
+    };
+
+    trustedDirectories = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "/home/alice/src/*" ];
+      description = ''
+        Absolute glob patterns for working directories nwrap may automatically
+        bind read-write. Matches the resolved path; * stays within a path
+        component and ** can span components. An empty list allows none.
+        Use --allow-untrusted-workspace to override for one run.
+      '';
     };
 
     mounts = lib.mkOption {

@@ -476,7 +476,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             command: command.iter().map(|value| (*value).to_string()).collect(),
-            containers: false,
+            ..Config::default()
         }
     }
 

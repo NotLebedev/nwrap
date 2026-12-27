@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 
 use crate::cli::Options;
@@ -19,6 +20,8 @@ use crate::mount::{self, Mount};
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     base: PathBuf,
+    #[serde(default)]
+    trusted_directories: Vec<String>,
     #[serde(default)]
     mounts: Vec<String>,
     #[serde(default)]
@@ -32,6 +35,8 @@ struct RawConfig {
 pub struct Config {
     /// Built base profile directory.
     pub base: PathBuf,
+    /// Absolute glob patterns for the automatic workspace bind.
+    pub trusted_directories: Vec<Pattern>,
     /// Mount points, in the order `bwrap` should receive them.
     pub mounts: Vec<Mount>,
     /// Environment variables; CLI values overwrite config values.
@@ -40,6 +45,31 @@ pub struct Config {
     pub command: Vec<String>,
     /// Whether rootless container support is enabled.
     pub containers: bool,
+}
+
+impl Config {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "escape control characters in the path"
+    )]
+    pub fn check_workspace(&self, cwd: &Path, allow_untrusted: bool) -> Result<()> {
+        let options = MatchOptions {
+            require_literal_separator: true,
+            ..MatchOptions::new()
+        };
+        if !allow_untrusted
+            && !self
+                .trusted_directories
+                .iter()
+                .any(|pattern| pattern.matches_path_with(cwd, options))
+        {
+            bail!(
+                "refusing to mount working directory {cwd:?} read-write: not matched by \
+                 trusted_directories; use --allow-untrusted-workspace to bypass for this run"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Parse `KEY=VALUE` for `--env` (used as a `clap` `value_parser`).
@@ -98,6 +128,19 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
         );
     }
 
+    let trusted_directories = raw
+        .trusted_directories
+        .iter()
+        .map(|pattern| {
+            if !Path::new(pattern).is_absolute() {
+                bail!("trusted_directories pattern {pattern:?} must be absolute");
+            }
+            Pattern::new(pattern)
+                .with_context(|| format!("invalid trusted_directories pattern {pattern:?}"))
+        })
+        .collect::<Result<_>>()
+        .with_context(|| format!("config file ({})", path.display()))?;
+
     let mut mounts = Vec::with_capacity(raw.mounts.len() + options.mounts.len());
     for spec in &raw.mounts {
         mounts.push(mount::parse_spec(spec, None)?);
@@ -133,6 +176,7 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
 
     Ok(Config {
         base: raw.base,
+        trusted_directories,
         mounts,
         env,
         command: options.command.clone(),
