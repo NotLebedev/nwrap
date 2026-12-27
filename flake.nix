@@ -41,8 +41,9 @@
 
       commonArgs = {
         pname = "nwrap";
-        version = cargoToml.package.version;
+        version = cargoToml.workspace.package.version;
         src = craneLib.cleanCargoSource ./.;
+        cargoExtraArgs = "--locked --workspace";
         strictDeps = true;
       };
 

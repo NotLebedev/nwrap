@@ -5,7 +5,7 @@
 //! them with `just test-integration`. When a prerequisite is missing they print
 //! a SKIP line and pass, so a host without the sandbox can still run the suite.
 //!
-//! Fixtures live in `tests/fixtures`; see `tests/fixtures/README.md`.
+//! Fixtures live alongside this test; see `fixtures/README.md`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -18,12 +18,13 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use tempfile::{TempDir, tempdir};
 
-#[test]
-fn helper_binaries_are_built() {
-    assert!(Path::new(env!("CARGO_BIN_EXE_nwrap-helper")).is_file());
-    assert!(Path::new(env!("CARGO_BIN_EXE_nwrap-shim")).is_file());
+fn repo() -> &'static Path {
+    // The launcher package lives two levels below the workspace root.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
 }
-const REPO: &str = env!("CARGO_MANIFEST_DIR");
 
 static SANDBOX: OnceLock<Option<Sandbox>> = OnceLock::new();
 /// The shared sandbox config and the fixture base profile are reused, so runs
@@ -229,7 +230,7 @@ fn base_profile_shell_is_the_configured_interpreter() {
         return;
     };
 
-    // The fixture config selects zsh through `tests/fixtures/build-sandbox`.
+    // The fixture config selects zsh through `fixtures/build-sandbox`.
     let shell =
         fs::canonicalize(run.sandbox.base.join("shell")).expect("resolve the base shell link");
     assert!(shell.starts_with("/nix/store"), "{}", shell.display());
@@ -364,7 +365,7 @@ fn mount_flag_adds_a_read_write_mount() {
     let mount = format!("{}:/data", host.path().display());
 
     let out = run.nwrap_in(
-        Path::new(REPO),
+        repo(),
         &[
             "--mount",
             &mount,
@@ -606,7 +607,7 @@ fn user_config_is_discovered() {
     };
     let home = home_with_config(&run.sandbox.base);
 
-    // The fixture config sets GREETING and mounts `tests/fixtures/mount` at
+    // The fixture config sets GREETING and mounts `fixtures/mount` at
     // /mounted read-only.
     let out = run_with_home(
         home.path(),
@@ -755,7 +756,7 @@ impl Sandbox {
         };
         let tmp = sandbox.home.join("warm-up");
         fs::create_dir_all(&tmp).expect("create the warm-up TMPDIR");
-        let warm_up = run_with_home(&sandbox.home, Path::new(REPO), &tmp, &["--", "true"]);
+        let warm_up = run_with_home(&sandbox.home, repo(), &tmp, &["--", "true"]);
         assert!(
             warm_up.status.success(),
             "warm-up run failed: {}",
@@ -801,7 +802,7 @@ impl SandboxRun {
     }
 }
 
-/// Build an output from `tests/fixtures/build-sandbox` against this checkout.
+/// Build an output from `fixtures/build-sandbox` against this checkout.
 fn build_fixture(output: &str) -> PathBuf {
     let build = Command::new("nix")
         .args([
@@ -813,7 +814,7 @@ fn build_fixture(output: &str) -> PathBuf {
             "--override-input",
             "sandboxLib",
         ])
-        .arg(format!("path:{REPO}"))
+        .arg(format!("path:{}", repo().display()))
         .arg("--print-out-paths")
         .arg(format!(
             "path:{}#{output}",
@@ -928,7 +929,7 @@ fn home_with_config(base: &Path) -> TempDir {
 }
 
 /// Copy a fixture tree, substituting the placeholders documented in
-/// `tests/fixtures/README.md` so the fixtures work in a checkout anywhere.
+/// `fixtures/README.md` so the fixtures work in a checkout anywhere.
 fn copy_text_tree(source: &Path, target: &Path, base: &Path) {
     fs::create_dir_all(target).expect("create a fixture directory");
     for entry in fs::read_dir(source)
@@ -954,7 +955,9 @@ fn assert_exit(output: &Output, code: i32) {
 }
 
 fn fixture(relative: &str) -> PathBuf {
-    Path::new(REPO).join("tests/fixtures").join(relative)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(relative)
 }
 
 fn path_str(path: &Path) -> &str {

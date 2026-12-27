@@ -8,10 +8,16 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
-use nwrap::bwrap::{self, Layout};
-use nwrap::config;
-use nwrap::signal::IgnoreSigint;
-use nwrap::{cli, mount, userns, validate_host};
+use bwrap::Layout;
+use signal::IgnoreSigint;
+
+mod bwrap;
+mod cli;
+mod config;
+mod mount;
+mod signal;
+mod userns;
+mod validate_host;
 
 fn main() -> ExitCode {
     match run() {

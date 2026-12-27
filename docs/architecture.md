@@ -126,6 +126,12 @@ container support is enabled.
 
 ## Development & testing
 
+`crates/nwrap` builds the launcher. `crates/nwrap-containers` builds the
+mapping helper and shim; its Rust library is shared only by those two binaries.
+The launcher and container tools have no Rust dependency on each other. The
+Nix package installs all three executables together in `bin/`, where the
+launcher can find its siblings when container support is enabled.
+
 Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
 `bubblewrap`, and `just`; `nix` comes from the host `PATH`).
 
@@ -136,9 +142,10 @@ just nix-check         # run flake checks (format, lints, tests)
 just nix-build         # build ./result/bin/nwrap (LTO, stripped)
 ```
 
-End-to-end tests in `tests/integration.rs` are `#[ignore]`d by default and
-print a `SKIP:` line if host prerequisites are missing. Fixtures live in
-`tests/fixtures/` (see `tests/fixtures/README.md`). Each integration run builds
-`tests/fixtures/build-sandbox` with `--override-input sandboxLib path:<checkout>`
-so changes to `lib/build-sandbox.nix` are tested directly against the working
-tree.
+`just test-integration` builds all three binaries, then runs the launcher’s
+end-to-end tests in `crates/nwrap/tests/integration.rs`. The tests are ignored by
+default and print a `SKIP:` line if host prerequisites are missing. See
+[`crates/nwrap/tests/fixtures/README.md`](../crates/nwrap/tests/fixtures/README.md)
+for the fixtures. Each integration run builds the `build-sandbox` fixture with
+`--override-input sandboxLib path:<checkout>` so changes to
+`lib/build-sandbox.nix` are tested directly against the working tree.

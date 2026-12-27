@@ -1,5 +1,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    nwrap::containers::helper::main()
+    nwrap_containers::helper_main()
 }

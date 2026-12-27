@@ -7,7 +7,6 @@
 //! UID/GID for bind-mounted files and the unprivileged payload.
 
 use crate::config::Config;
-use crate::containers::{HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH};
 use crate::mount::Mode;
 use crate::userns::Identity;
 use anyhow::{Context, Result};
@@ -16,13 +15,19 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-pub(crate) const NIX_DAEMON_DIR: &str = "/nix/var/nix/daemon-socket";
+pub const NIX_DAEMON_DIR: &str = "/nix/var/nix/daemon-socket";
 const WORKSPACE: &str = "/workspace";
 /// Stable sandbox path for the base profile, like NixOS's `/run/current-system/sw`.
 const PROFILE: &str = "/run/nwrap/profile";
 const PROFILE_BIN: &str = "/run/nwrap/profile/bin";
-pub(crate) const PROFILE_ENTRY: &str = "/run/nwrap/profile/entry";
+const PROFILE_ENTRY: &str = "/run/nwrap/profile/entry";
 const PROFILE_SHELL: &str = "/run/nwrap/profile/shell";
+
+// Runtime interface with the sibling nwrap-containers executables.
+const HELPER_ENTRY_FLAG: &str = "--entry";
+const HELPER_PATH: &str = "/run/nwrap/helper";
+const SHIM_PATH: &str = "/run/nwrap/shim";
+const SHIM_DIR: &str = "/run/nwrap/bin";
 
 /// Mount points whose ancestors the payload must be able to traverse.
 /// Bubblewrap creates missing parents as mode 0700, which would lock out the
@@ -42,7 +47,7 @@ const MOUNT_DIRS: &[&str] = &[
 
 /// Extra directories created for `--containers` (cgroup inspection, TUN device,
 /// helper shims, and private temp storage).
-const CONTAINER_MOUNT_DIRS: &[&str] = &["/dev/net", "/run/nwrap/bin", "/sys", "/sys/fs", "/var"];
+const CONTAINER_MOUNT_DIRS: &[&str] = &["/dev/net", SHIM_DIR, "/sys", "/sys/fs", "/var"];
 
 /// Host and sandbox locations the invocation is assembled from.
 #[derive(Debug, Clone)]

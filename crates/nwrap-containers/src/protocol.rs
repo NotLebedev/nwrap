@@ -11,29 +11,29 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-pub(super) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const MAX_REQUEST_BYTES: usize = 32 * 1024;
-pub(super) const MAX_RESPONSE_BYTES: usize = 2048;
+pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 2048;
 // Linux supports at most 340 map lines, with a write smaller than a page.
-pub(super) const MAX_MAP_LINES: usize = 340;
-pub(super) const MAX_MAP_BYTES: usize = 4095;
+pub const MAX_MAP_LINES: usize = 340;
+pub const MAX_MAP_BYTES: usize = 4095;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum IdKind {
+pub enum IdKind {
     Uid,
     Gid,
 }
 
 impl IdKind {
-    pub(crate) fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
             Self::Uid => "uid",
             Self::Gid => "gid",
         }
     }
 
-    pub(crate) fn shim_name(self) -> &'static str {
+    pub fn shim_name(self) -> &'static str {
         match self {
             Self::Uid => "newuidmap",
             Self::Gid => "newgidmap",
@@ -42,32 +42,32 @@ impl IdKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct IdRange {
-    pub(crate) inner: u32,
-    pub(crate) outer: u32,
-    pub(crate) count: u32,
+pub struct IdRange {
+    pub inner: u32,
+    pub outer: u32,
+    pub count: u32,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct MapRequest {
-    pub(crate) kind: IdKind,
-    pub(crate) pid: u32,
-    pub(crate) ranges: Vec<IdRange>,
+pub struct MapRequest {
+    pub kind: IdKind,
+    pub pid: u32,
+    pub ranges: Vec<IdRange>,
 }
 
-pub(crate) fn parse_request(request: &str) -> Result<MapRequest> {
+pub fn parse_request(request: &str) -> Result<MapRequest> {
     let request: MapRequest = serde_json::from_str(request).context("invalid mapping request")?;
     validate_request(&request)?;
     Ok(request)
 }
 
-pub(crate) fn format_request(request: &MapRequest) -> Result<String> {
+pub fn format_request(request: &MapRequest) -> Result<String> {
     let mut line = serde_json::to_string(request).context("cannot encode mapping request")?;
     line.push('\n');
     Ok(line)
 }
 
-pub(super) fn validate_request(request: &MapRequest) -> Result<()> {
+pub fn validate_request(request: &MapRequest) -> Result<()> {
     if request.pid == 0 {
         bail!("PID must be greater than zero");
     }
@@ -85,11 +85,7 @@ pub(super) fn validate_request(request: &MapRequest) -> Result<()> {
 
 /// Read one newline-terminated frame, without waiting for the peer to close.
 /// Both the byte budget and the deadline apply to the entire frame.
-pub(super) fn read_frame(
-    mut stream: &UnixStream,
-    limit: usize,
-    deadline: Instant,
-) -> Result<String> {
+pub fn read_frame(mut stream: &UnixStream, limit: usize, deadline: Instant) -> Result<String> {
     let mut buffer = [0; 1024];
     let mut frame = Vec::new();
     loop {
@@ -112,11 +108,7 @@ pub(super) fn read_frame(
     }
 }
 
-pub(super) fn write_frame(
-    mut stream: &UnixStream,
-    mut line: &[u8],
-    deadline: Instant,
-) -> Result<()> {
+pub fn write_frame(mut stream: &UnixStream, mut line: &[u8], deadline: Instant) -> Result<()> {
     while !line.is_empty() {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
         match stream.write(line) {

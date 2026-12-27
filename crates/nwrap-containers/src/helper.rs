@@ -28,8 +28,10 @@ use super::protocol::{
     EXCHANGE_TIMEOUT, IdKind, IdRange, MAX_MAP_BYTES, MAX_MAP_LINES, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, MapRequest, parse_request, read_frame, write_frame,
 };
-use super::{HELPER_BROKER_FLAG, HELPER_ENTRY_FLAG, HELPER_PATH, SHIM_DIR, SHIM_PATH, SOCKET_PATH};
-use crate::bwrap::PROFILE_ENTRY;
+use super::{
+    HELPER_BROKER_FLAG, HELPER_ENTRY_FLAG, HELPER_PATH, PROFILE_ENTRY, SHIM_DIR, SHIM_PATH,
+    SOCKET_PATH,
+};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -343,7 +345,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::containers::protocol::format_request;
+    use crate::protocol::format_request;
 
     const UID_MAP: &str = "\
          1000       1000          1

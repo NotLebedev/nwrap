@@ -185,7 +185,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "rustix",
  "serde",
  "serde_json",
  "signal-hook",
@@ -193,6 +192,16 @@ dependencies = [
  "uzers",
  "which",
  "xdg",
+]
+
+[[package]]
+name = "nwrap-containers"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

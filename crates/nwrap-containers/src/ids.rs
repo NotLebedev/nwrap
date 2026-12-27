@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 
 use super::protocol::IdRange;
 
-pub(super) const SUBUID: &str = "/etc/subuid";
-pub(super) const SUBGID: &str = "/etc/subgid";
+pub const SUBUID: &str = "/etc/subuid";
+pub const SUBGID: &str = "/etc/subgid";
 
 /// Keep the singleton self-map usable, but don't advertise it as subordinate.
 /// Merge contiguous host IDs: util-linux can split the corresponding guest IDs
@@ -43,7 +43,7 @@ fn guest_subids(name: &str, map: &[IdRange], self_id: u32) -> Result<String> {
     Ok(output)
 }
 
-pub(super) fn write_guest_ids(path: &str, name: &str, map: &[IdRange], self_id: u32) -> Result<()> {
+pub fn write_guest_ids(path: &str, name: &str, map: &[IdRange], self_id: u32) -> Result<()> {
     let data =
         guest_subids(name, map, self_id).with_context(|| format!("cannot prepare {path}"))?;
     // These paths are on the sandbox's private /etc. Never overwrite an existing

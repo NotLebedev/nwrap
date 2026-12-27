@@ -27,7 +27,7 @@ build-release:
     cargo build --release
 
 run:
-    cargo run
+    cargo run -p nwrap --bin nwrap
 
 # Nix gates: (fmt|lints|tests) as the flake defines them. `nix flake check`
 # is not used because it also builds every package output.
@@ -40,4 +40,5 @@ nix-build:
 # End-to-end tests: bubblewrap, a store-based nix with a running daemon.
 # They skip themselves when a prerequisite is missing.
 test-integration:
-    cargo test --test integration -- --ignored
+    cargo build --workspace --bins
+    cargo test -p nwrap --test integration -- --ignored
