@@ -103,8 +103,18 @@ Mount specs are accepted in both `programs.nwrap.mounts` and `-m`/`--mount`:
 
 - `HOST:CONTAINER` — bind `HOST` at `CONTAINER` read-write.
 - `HOST:CONTAINER:ro` / `HOST:CONTAINER:rw` — bind with explicit mode.
-- `CONTAINER` / `CONTAINER:ro` / `CONTAINER:rw` — shorthand where host and
-  container paths are identical.
+- `HOST:CONTAINER:ro+w` — show a host directory through a temporary writable
+  overlay. Creates, edits, and deletions are discarded when the sandbox exits.
+- `CONTAINER[:ro|rw|ro+w]` — shorthand where host and container paths are identical.
+
+For example, `nwrap -m "$HOME/.pi:ro+w" -- pi` lets Pi update its files without
+persisting those changes to the host. This requires a kernel with rootless
+OverlayFS support and a base profile built with `lib.buildSandbox`. The source
+must be a readable, searchable directory; the sandbox user owns the overlay
+root (mode `0700`), but normal permissions still apply to entries from the source.
+A separate read-write mount of the same host files remains read-write.
+Keep the source path and permissions stable during startup: as with bind mounts,
+the host check and Bubblewrap's open are separate operations.
 
 Rules and constraints:
 
@@ -123,10 +133,12 @@ Rules and constraints:
 - **Mount-point creation**:
     - In the sandbox's private filesystem (including the default `$HOME`),
       missing parent directories and mount points are created automatically.
-    - Inside an earlier host bind mount (for example, in the workspace), the
+    - Inside an earlier host-backed mount (for example, in the workspace), the
       destination must already exist and match the source type (file or
       directory). The path from the earlier mount to that destination may not
       cross a symlink. Don't rename or replace those targets during startup.
+      For an earlier `:ro+w` mount, nested destinations may not cross a host
+      submount: OverlayFS does not include those submounts in the view.
 - **Order**: configured mounts are applied in order, followed by CLI `--mount`
   flags.
 
@@ -203,6 +215,12 @@ rebuilt from:
 2. Variables from `programs.nwrap.env`.
 3. Variables from CLI `-e`/`--env KEY=VALUE` (overrides configured values).
 4. Fixed variables exported by the base profile during entry.
+
+Config and `--env` are trusted launcher input. Their variables intentionally
+reach the trusted profile `enter` script before it drops namespace-root
+privileges, so custom entry scripts can receive settings this way. Package
+activation scripts are separate and run with the clean environment described
+above.
 
 Setting any variable listed in the base profile's `reserved-env` file via config
 or `--env` is rejected before launch. For profiles built with

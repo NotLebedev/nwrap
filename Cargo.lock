@@ -192,6 +192,7 @@ dependencies = [
  "anyhow",
  "clap",
  "glob",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,8 +1,8 @@
-//! Bind mount specification parsing, source validation, and destination setup.
+//! Mount specification parsing, source validation, and destination setup.
 //!
 //! Supported forms:
-//! - `HOST:CONTAINER[:ro|rw]`
-//! - `CONTAINER[:ro|rw]` (mounts the same host path at the same sandbox path)
+//! - `HOST:CONTAINER[:ro|rw|ro+w]`
+//! - `CONTAINER[:ro|rw|ro+w]` (mounts the same host path at the same sandbox path)
 //!
 //! Container paths must be absolute, contain no `..`, and contain no `:`.
 //! Host paths in config files must be absolute; CLI host paths may be relative
@@ -19,11 +19,12 @@ use anyhow::{Context, Result, bail, ensure};
 pub enum Mode {
     ReadWrite,
     ReadOnly,
+    TemporaryOverlay,
     OptionalReadOnly,
     OptionalDevice,
 }
 
-/// A parsed bind mount.
+/// A parsed mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
     /// Absolute host path.
@@ -66,11 +67,11 @@ pub fn parse_spec(spec: &str, relative_base: Option<&Path>) -> Result<Mount> {
     let spec = spec.trim();
     ensure!(!spec.is_empty(), "empty mount spec");
     let parts: Vec<_> = spec.split(':').collect();
-    let (body, mode) = if let Some(body) = parts.strip_suffix(&["ro"]) {
-        (body, Mode::ReadOnly)
-    } else {
-        let body = parts.strip_suffix(&["rw"]).unwrap_or(&parts);
-        (body, Mode::ReadWrite)
+    let (body, mode) = match parts.split_last() {
+        Some((&"ro", body)) => (body, Mode::ReadOnly),
+        Some((&"rw", body)) => (body, Mode::ReadWrite),
+        Some((&"ro+w", body)) => (body, Mode::TemporaryOverlay),
+        _ => (parts.as_slice(), Mode::ReadWrite),
     };
     let (host, container) = match body {
         [] => bail!("mount spec ({spec}) has a mode but no path"),
@@ -177,11 +178,34 @@ impl Plan {
                 Step::Dir(dir) if dir.target.starts_with(home) => &dir.target,
                 _ => return None,
             };
-            let covered = self.steps[i + 1..].iter().any(
-                |later| matches!(later, Step::Bind(mount) if target.starts_with(&mount.container)),
-            );
-            (!covered).then_some(target.as_path())
+            (!self.covered_by_later_bind(i, target)).then_some(target.as_path())
         })
+    }
+
+    /// Transfer only temporary overlay roots that will be visible at entry.
+    pub fn overlay_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, step)| match step {
+                Step::Bind(Mount {
+                    container,
+                    mode: Mode::TemporaryOverlay,
+                    ..
+                }) if !self.covered_by_later_bind(i, container) => Some(container.as_path()),
+                _ => None,
+            })
+    }
+
+    fn covered_by_later_bind(&self, i: usize, target: &Path) -> bool {
+        self.steps[i + 1..]
+            .iter()
+            .any(|step| matches!(step, Step::Bind(mount) if target.starts_with(&mount.container)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_steps(steps: Vec<Step>) -> Self {
+        Self { steps }
     }
 
     fn has_target(&self, target: &Path) -> bool {
@@ -225,6 +249,27 @@ impl Plan {
                 format!("mount source is not accessible: {}", mount.host.display())
             })?,
         };
+        if mount.mode == Mode::TemporaryOverlay {
+            use rustix::fs::{Access, AtFlags, Mode, OFlags, accessat, open};
+
+            ensure!(
+                source.is_dir(),
+                "mount source for :ro+w must be a directory: {}",
+                mount.host.display()
+            );
+            open(
+                &mount.host,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .and_then(|fd| accessat(&fd, ".", Access::EXEC_OK, AtFlags::EACCESS))
+            .with_context(|| {
+                format!(
+                    "lower directory must be readable and searchable: {}",
+                    mount.host.display()
+                )
+            })?;
+        }
         // A later bind can hide an earlier one, even if the earlier one is deeper.
         let parent = self.steps.iter().rev().find(|step| {
             !matches!(step, Step::Dir(_)) && mount.container.starts_with(step.target())
@@ -382,6 +427,27 @@ fn check_nested_target(mount: &Mount, base: &Mount, is_dir: bool) -> Result<()> 
             base.container.display()
         );
     }
+    if base.mode == Mode::TemporaryOverlay && !relative.as_os_str().is_empty() {
+        use rustix::fs::{Mode, OFlags, ResolveFlags, open, openat2};
+
+        let flags = OFlags::PATH | OFlags::CLOEXEC;
+        let root = open(&base.host, flags | OFlags::DIRECTORY, Mode::empty())?;
+        // OverlayFS does not include mounts below the lower directory.
+        openat2(
+            &root,
+            relative,
+            flags,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )
+        .with_context(|| {
+            format!(
+                "cannot validate mount destination {} without crossing a submount or symlink in overlay source {}",
+                mount.container.display(),
+                base.host.display()
+            )
+        })?;
+    }
     ensure!(
         meta.is_dir() == is_dir,
         "mount source {} and destination {} must both be directories or both be files",
@@ -417,6 +483,14 @@ mod tests {
             bind("/data", "/ro-view", Mode::ReadOnly)
         );
         assert_eq!(
+            parse_spec("/data:/view:ro+w", None).unwrap(),
+            bind("/data", "/view", Mode::TemporaryOverlay)
+        );
+        assert_eq!(
+            parse_spec("/tmpvol:ro+w", None).unwrap(),
+            bind("/tmpvol", "/tmpvol", Mode::TemporaryOverlay)
+        );
+        assert_eq!(
             parse_spec("/tmpvol", None).unwrap(),
             bind("/tmpvol", "/tmpvol", Mode::ReadWrite)
         );
@@ -440,6 +514,7 @@ mod tests {
             ("", None, "empty mount spec"),
             ("ro", None, "mode but no path"),
             ("rw", None, "mode but no path"),
+            ("ro+w", None, "mode but no path"),
             (":ro", None, "empty container path"),
             ("/a:", None, "empty container path"),
             (":/x", None, "empty host path"),
@@ -521,7 +596,12 @@ mod tests {
         std::os::unix::fs::symlink("target", child.join("alias")).unwrap();
 
         let mut plan = Plan::default();
-        plan.bind(bind(parent, "/outer", Mode::ReadOnly)).unwrap();
+        assert_err(
+            &plan.bind(bind(&file, "/overlay", Mode::TemporaryOverlay)),
+            "mount source for :ro+w must be a directory",
+        );
+        plan.bind(bind(parent, "/outer", Mode::TemporaryOverlay))
+            .unwrap();
         plan.bind(bind(&child, "/outer/nested", Mode::ReadWrite))
             .unwrap();
         plan.bind(bind(&child, "/outer/nested/target", Mode::ReadOnly))
@@ -552,6 +632,28 @@ mod tests {
             "does not exist inside mounted host path",
         );
         assert!(!replacement.join("nested/target").exists());
+    }
+
+    #[test]
+    fn overlay_dirs_include_only_visible_roots() {
+        let plan = Plan::from_steps(
+            [
+                ("/open", Mode::TemporaryOverlay),
+                ("/replaced", Mode::TemporaryOverlay),
+                ("/replaced/./", Mode::ReadOnly),
+                ("/parent/hidden", Mode::TemporaryOverlay),
+                ("/parent", Mode::ReadWrite),
+                ("/with-child", Mode::TemporaryOverlay),
+                ("/with-child/child", Mode::ReadOnly),
+            ]
+            .into_iter()
+            .map(|(target, mode)| Step::Bind(bind("/source", target, mode)))
+            .collect(),
+        );
+        assert_eq!(
+            plan.overlay_dirs().collect::<Vec<_>>(),
+            [Path::new("/open"), Path::new("/with-child")]
+        );
     }
 
     #[test]

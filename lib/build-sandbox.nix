@@ -138,9 +138,8 @@ let
     esac
   '';
   # Start as namespace root after Bubblewrap sets up the mounts. Give the user
-  # ownership of the private home directories listed before `--`, and run
-  # activation without capabilities. Then switch to the user's UID/GID for
-  # the Nix trust check and payload.
+  # ownership of the listed private home directories and temporary overlay
+  # roots, then run activation and drop privileges for the payload.
   enter = pkgs.writeShellScript "nwrap-enter" ''
     set -euo pipefail
     profile=$(cd "$(dirname "$0")" && pwd -P)
@@ -158,6 +157,56 @@ let
         exit 1
       fi
       ${lib.getExe' pkgs.coreutils-full "chown"} --no-dereference -- "$uid:$gid" "$1"
+      shift
+    done
+    shift
+
+    own_overlay() (
+      [ -d "$1" ] && [ ! -L "$1" ] || return 1
+      IFS= read -r -d "" target < <(${lib.getExe' pkgs.coreutils-full "realpath"} -ez -- "$1") || return 1
+      IFS= read -r -d "" lexical < <(${lib.getExe' pkgs.coreutils-full "realpath"} -sz -- "$1") || return 1
+      [ "$target" = "$lexical" ] || return 1
+
+      # Keep the checked inode even if a host-backed ancestor moves. The
+      # trailing /. requires a directory even if the path changes at open.
+      exec {fd}<"$target/." || return 1
+      pinned=/proc/self/fd/$fd
+      fdinfo=/proc/self/fdinfo/$fd
+      [ "$(${lib.getExe' pkgs.coreutils-full "stat"} -f -c %T -- \
+        /proc /proc/self/fd "$fdinfo" /proc/self/mountinfo)" = $'proc\nproc\nproc\nproc' ] || return 1
+      [ -d "$pinned" ] || return 1
+      [ "$(${lib.getExe' pkgs.coreutils-full "stat"} -Lc '%u:%g' -- "$pinned")" = '0:0' ] || return 1
+      # The private overlay is a different filesystem from its parent. A
+      # subdirectory has the same mount ID as the root, but not this boundary.
+      device=$(${lib.getExe' pkgs.coreutils-full "stat"} -Lc %d -- "$pinned") || return 1
+      parent_device=$(${lib.getExe' pkgs.coreutils-full "stat"} -Lc %d -- "$pinned/..") || return 1
+      [ "$device" != "$parent_device" ] || return 1
+      mount_id=
+      while read -r key value; do
+        if [ "$key" = mnt_id: ]; then
+          mount_id=$value
+          break
+        fi
+      done < "$fdinfo"
+      [[ $mount_id =~ ^[0-9]+$ ]] || return 1
+      mnt=$(${lib.getExe' pkgs.coreutils-full "env"} -i ${lib.getExe' pkgs.util-linux "findmnt"} \
+        -krn -o FSTYPE,FSROOT,FS-OPTIONS --id "$mount_id" --mountpoint "$target") || return 1
+      case "$mnt" in
+        overlay\ /\ *,upperdir=/tmp-overlay-upper-*) ;;
+        *) return 1 ;;
+      esac
+      # Follow the FD magic link as an intermediate component, not a mutable
+      # destination path. The final component (.) is the pinned directory.
+      ${lib.getExe' pkgs.coreutils-full "chown"} --no-dereference -- "$uid:$gid" "$pinned/." || return 1
+      ${lib.getExe' pkgs.coreutils-full "chmod"} 0700 -- "$pinned/." || return 1
+      exec {fd}<&-
+    )
+
+    while [ "$1" != -- ]; do
+      if ! own_overlay "$1"; then
+        printf 'nwrap: not a private temporary overlay root: %s\n' "$1" >&2
+        exit 1
+      fi
       shift
     done
     shift

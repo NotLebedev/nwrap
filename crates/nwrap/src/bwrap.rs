@@ -7,7 +7,7 @@
 //! UID/GID for bind-mounted files and the unprivileged payload.
 
 use crate::config::Config;
-use crate::mount::{Directory, HELPER_PATH, Layout, Mode, Plan, SHIM_DIR, Step};
+use crate::mount::{Directory, HELPER_PATH, Layout, Mode, Mount, Plan, SHIM_DIR, Step};
 use crate::userns::Identity;
 use anyhow::{Context, Result};
 use std::ffi::{OsStr, OsString};
@@ -23,8 +23,7 @@ struct Argv(Vec<OsString>);
 
 impl Argv {
     fn push(&mut self, arg: impl AsRef<OsStr>) {
-        let Self(args) = self;
-        args.push(arg.as_ref().to_os_string());
+        self.0.push(arg.as_ref().to_os_string());
     }
 
     fn pair(&mut self, flag: &str, value: impl AsRef<OsStr>) {
@@ -76,14 +75,21 @@ pub fn run_argv(
             Step::Proc => argv.pair("--proc", "/proc"),
             Step::Dev => argv.pair("--dev", "/dev"),
             Step::Dir(dir) => argv.directory("--dir", dir),
-            Step::Bind(mount) => {
-                let flag = match mount.mode {
-                    Mode::ReadWrite => "--bind",
-                    Mode::ReadOnly | Mode::OptionalReadOnly => "--ro-bind",
-                    Mode::OptionalDevice => "--dev-bind",
-                };
-                argv.triple(flag, &mount.host, &mount.container);
-            }
+            Step::Bind(Mount {
+                host,
+                container,
+                mode,
+            }) => match mode {
+                Mode::ReadWrite => argv.triple("--bind", host, container),
+                Mode::ReadOnly | Mode::OptionalReadOnly => {
+                    argv.triple("--ro-bind", host, container);
+                }
+                Mode::TemporaryOverlay => {
+                    argv.pair("--overlay-src", host);
+                    argv.pair("--tmp-overlay", container);
+                }
+                Mode::OptionalDevice => argv.triple("--dev-bind", host, container),
+            },
             Step::Data { fd, target } => {
                 argv.pair("--perms", "0555");
                 argv.triple("--ro-bind-data", fd.to_string(), target);
@@ -94,8 +100,7 @@ pub fn run_argv(
     argv.pair("--chdir", &layout.workspace_target);
     push_environment(&mut argv, config, layout, ids, interactive, term);
     push_command(&mut argv, config, mounts, layout);
-    let Argv(arguments) = argv;
-    arguments
+    argv.0
 }
 
 fn push_environment(
@@ -138,6 +143,10 @@ fn push_command(argv: &mut Argv, config: &Config, mounts: &Plan, layout: &Layout
         argv.push(dir);
     }
     argv.push("--");
+    for dir in mounts.overlay_dirs() {
+        argv.push(dir);
+    }
+    argv.push("--");
     if config.command.is_empty() {
         argv.push(PROFILE_SHELL);
     } else {
@@ -170,16 +179,14 @@ pub fn run(
     let profile_bwrap = layout.sandbox_base.join("bin/bwrap");
     let mut command = if containers {
         let exe = std::env::current_exe().context("cannot locate the nwrap executable")?;
-        let helper = exe.with_file_name("nwrap-helper");
-        let shim = exe.with_file_name("nwrap-shim");
         let shell = layout.sandbox_base.join("bin/sh");
         let mut command = Command::new(shell);
         command
             .arg("-c")
             .arg(r#"exec 3<"$1"; exec 4<"$2"; shift 2; exec "$@""#)
             .arg("sh")
-            .arg(helper)
-            .arg(shim)
+            .arg(exe.with_file_name("nwrap-helper"))
+            .arg(exe.with_file_name("nwrap-shim"))
             .arg(&profile_unshare);
         command
     } else {
@@ -194,6 +201,7 @@ pub fn run(
         .with_context(|| format!("cannot run the sandbox via {}", profile_unshare.display()))?;
     Ok(ExitCode::from(status_code(status)))
 }
+
 /// Status a child process implies: its exit code, or `128 + signal` when killed.
 fn status_code(status: ExitStatus) -> u8 {
     use std::os::unix::process::ExitStatusExt;
@@ -221,6 +229,15 @@ mod tests {
     };
 
     fn argv(containers: bool, command: &[&str], term: Option<&OsStr>) -> Vec<OsString> {
+        argv_for_plan(containers, command, term, &Plan::default())
+    }
+
+    fn argv_for_plan(
+        containers: bool,
+        command: &[&str],
+        term: Option<&OsStr>,
+        mounts: &Plan,
+    ) -> Vec<OsString> {
         let config = Config {
             containers,
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -232,28 +249,61 @@ mod tests {
             workspace: PathBuf::from("/work/project"),
             workspace_target: PathBuf::from("/workspace"),
         };
-        run_argv(
-            &config,
-            &layout,
-            &Plan::default(),
-            &IDS,
-            term.is_some(),
-            term,
-        )
+        run_argv(&config, &layout, mounts, &IDS, term.is_some(), term)
     }
 
     #[test]
     fn payload_args_follow_the_private_setup_args() {
         let base = argv(false, &["sh", "--", "-x"], None);
-        assert!(
-            base.ends_with(&["--", PROFILE_ENTRY, "--", "sh", "--", "-x",].map(OsString::from))
-        );
+        let base_tail = ["--", PROFILE_ENTRY, "--", "--", "sh", "--", "-x"];
+        assert!(base.ends_with(&base_tail.map(OsString::from)));
         let containers = argv(true, &["true"], None);
-        assert!(
-            containers.ends_with(
-                &["--", HELPER_PATH, HELPER_ENTRY_FLAG, "--", "true",].map(OsString::from)
-            )
+        let container_tail = ["--", HELPER_PATH, HELPER_ENTRY_FLAG, "--", "--", "true"];
+        assert!(containers.ends_with(&container_tail.map(OsString::from)));
+    }
+
+    #[test]
+    fn temporary_overlays_mount_in_order_but_only_visible_roots_are_passed_to_entry() {
+        let plan = Plan::from_steps(
+            [
+                ("/home/nixdev/visible", Mode::TemporaryOverlay),
+                ("/covered", Mode::TemporaryOverlay),
+                ("/covered", Mode::ReadOnly),
+            ]
+            .into_iter()
+            .map(|(target, mode)| {
+                Step::Bind(crate::mount::Mount {
+                    host: "/source".into(),
+                    container: target.into(),
+                    mode,
+                })
+            })
+            .collect(),
         );
+        let args = argv_for_plan(false, &["true"], None, &plan);
+        let mounts = [
+            "--overlay-src",
+            "/source",
+            "--tmp-overlay",
+            "/home/nixdev/visible",
+            "--overlay-src",
+            "/source",
+            "--tmp-overlay",
+            "/covered",
+            "--ro-bind",
+            "/source",
+            "/covered",
+        ];
+        assert!(args.windows(mounts.len()).any(|window| window == mounts));
+        let tail = [
+            "--",
+            PROFILE_ENTRY,
+            "--",
+            "/home/nixdev/visible",
+            "--",
+            "true",
+        ];
+        assert!(args.ends_with(&tail.map(OsString::from)));
     }
 
     #[test]

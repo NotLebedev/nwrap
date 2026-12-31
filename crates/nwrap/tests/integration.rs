@@ -11,7 +11,7 @@
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -471,6 +471,145 @@ fn mount_flag_can_mount_read_only() {
 
     assert_exit(&out, 0);
     assert_eq!(stdout(&out), "hello from the fixture\n");
+}
+
+#[test]
+#[ignore = "needs rootless OverlayFS, a store-based nix with a running daemon, and x86_64"]
+fn temporary_overlay_changes_are_discarded() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let host = tempdir().expect("host directory");
+    let input = host.path().join("input.txt");
+    let deleted = host.path().join("delete.txt");
+    let created = host.path().join("created.txt");
+    fs::write(&input, "original").expect("write input file");
+    fs::write(&deleted, "keep on host").expect("write file to delete in overlay");
+    let before = fs::metadata(host.path()).expect("lower directory metadata");
+    let mount = format!(
+        "{}:{}/.agent:ro+w",
+        host.path().display(),
+        run.sandbox.home.display()
+    );
+
+    let out = run.nwrap(&[
+        "--no-containers",
+        "--mount",
+        &mount,
+        "--",
+        "sh",
+        "-ec",
+        r#"cd "$HOME/.agent"
+           test "$(cat input.txt)" = original
+           printf updated > input.txt
+           test "$(cat input.txt)" = updated
+           rm delete.txt
+           test ! -e delete.txt
+           touch new.txt
+           mv new.txt created.txt
+           test -f created.txt"#,
+    ]);
+    assert_exit(&out, 0);
+    assert_eq!(fs::read_to_string(input).unwrap(), "original");
+    assert_eq!(fs::read_to_string(deleted).unwrap(), "keep on host");
+    assert!(!created.exists());
+    let after = fs::metadata(host.path()).expect("lower directory metadata after sandbox");
+    assert_eq!(
+        (after.uid(), after.gid(), after.mode()),
+        (before.uid(), before.gid(), before.mode())
+    );
+
+    let config = run.tmp.path().join("overlay.json");
+    fs::write(
+        &config,
+        serde_json::json!({"base": run.sandbox.base, "mounts": [mount]}).to_string(),
+    )
+    .expect("write overlay config");
+    let out = run.nwrap(&[
+        "--containers",
+        "--allow-untrusted-workspace",
+        "--config",
+        path_str(&config),
+        "--",
+        "sh",
+        "-ec",
+        r#"cd "$HOME/.agent"
+           test "$(cat input.txt)" = original
+           test -f delete.txt
+           test ! -e created.txt"#,
+    ]);
+    assert_exit(&out, 0);
+}
+
+#[test]
+#[ignore = "needs rootless OverlayFS, a store-based nix with a running daemon, and x86_64"]
+fn temporary_overlay_preserves_mount_order_and_hides_storage() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let host = tempdir().expect("host directory");
+    for subdir in ["view", "covered", "lower", "replacement"] {
+        fs::create_dir(host.path().join(subdir)).expect("create mount directory");
+    }
+    fs::write(host.path().join("lower/config"), "lower").unwrap();
+    fs::write(host.path().join("config"), "mounted").unwrap();
+    fs::write(host.path().join("replacement/sentinel"), "replacement").unwrap();
+    let lower = host.path().join("lower");
+    let replacement = host.path().join("replacement");
+    let out = run.nwrap(&[
+        "-m",
+        &format!("{}:/outer:ro", host.path().display()),
+        "-m",
+        &format!("{}:/outer/view/./:ro+w", lower.display()),
+        "-m",
+        &format!(
+            "{}:/outer/view/config:ro",
+            host.path().join("config").display()
+        ),
+        "-m",
+        &format!("{}:/outer/covered:ro+w", lower.display()),
+        "-m",
+        &format!("{}:/outer/covered:ro", replacement.display()),
+        "-m",
+        &format!("{}:/base-overlay:ro+w", run.sandbox.base.display()),
+        "--",
+        "sh",
+        "-ec",
+        r#"test "$(cat /outer/view/config)" = mounted
+           touch /outer/view/created
+           test "$(cat /outer/covered/sentinel)" = replacement
+           test "$(stat -c '%u:%g %a' /outer/view)" = "$(id -u):$(id -g) 700"
+           test "$(stat -c '%u:%g %a' /base-overlay)" = "$(id -u):$(id -g) 700"
+           test -x /base-overlay/bin/sh
+           touch /base-overlay/created
+           for scratch in /tmp-overlay*; do test ! -e "$scratch"; done"#,
+    ]);
+    assert_exit(&out, 0);
+    assert!(!lower.join("created").exists());
+    assert_eq!(
+        fs::read_to_string(replacement.join("sentinel")).unwrap(),
+        "replacement"
+    );
+    assert!(!run.sandbox.base.join("created").exists());
+}
+
+#[test]
+#[ignore = "needs rootless OverlayFS, a store-based nix with a running daemon, and x86_64"]
+fn temporary_overlay_rejects_unreadable_or_unsearchable_lower() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let lower = tempdir().expect("host directory");
+    let mount = format!("{}:/data:ro+w", lower.path().display());
+    for mode in [0o000, 0o300, 0o600] {
+        fs::set_permissions(lower.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let out = run.nwrap(&["-m", &mount, "--", "sh", "-c", "touch payload-ran"]);
+        assert_exit(&out, 1);
+        assert!(stderr(&out).contains("lower directory must be readable and searchable"));
+        assert!(!run.workspace.path().join("payload-ran").exists());
+        assert_eq!(fs::metadata(lower.path()).unwrap().mode() & 0o777, mode);
+    }
+    fs::set_permissions(lower.path(), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

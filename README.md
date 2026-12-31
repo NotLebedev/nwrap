@@ -76,8 +76,8 @@ and keeps the base profile rooted against Nix garbage collection.
             ];
             trustedDirectories = [ "${config.home.homeDirectory}/src/*" ];
             mounts = [
-              # Same path on host and in sandbox (rw by default)
-              "${config.home.homeDirectory}/.pi"
+              # Same path; Pi's changes stay in this sandbox run
+              "${config.home.homeDirectory}/.pi:ro+w"
               # Custom target path, read-only
               "/srv/cache:/cache:ro"
             ];
@@ -109,7 +109,7 @@ nwrap -- sh -c 'echo "hello from sandbox"'
 nwrap -- nix develop --command sh -c 'cargo test'
 
 # Add per-run mounts and environment variables
-nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
+nwrap -m "$HOME/.pi:ro+w" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 ```
 
 ### CLI flags
@@ -117,7 +117,7 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 | Flag | Description |
 |---|---|
 | `--allow-untrusted-workspace` | Mount the resolved working directory read-write for this run even if it is not in the trusted list. |
-| `-m`, `--mount <SPEC>` | Extra bind mount (repeatable). Forms: `HOST:CONTAINER[:ro\|rw]` or `CONTAINER[:ro\|rw]` (same path on host and in sandbox). Default mode is `rw`. |
+| `-m`, `--mount <SPEC>` | Extra mount (repeatable). Forms: `HOST:CONTAINER[:ro\|rw\|ro+w]` or `CONTAINER[:ro\|rw\|ro+w]` (same path on host and in sandbox). Default is `rw`; `ro+w` gives a directory a temporary writable overlay. |
 | `-e`, `--env <KEY=VALUE>` | Extra environment variable (repeatable). Overrides configured values; names reserved by the base profile are rejected. |
 | `--containers` | Enable rootless container runtime support for this run (overrides `containers` in config; helper/shim binaries, filtered subordinate IDs, and container mounts). |
 | `--no-containers` | Disable rootless container runtime support for this run (overrides `containers` in config). |
@@ -132,7 +132,7 @@ nwrap -m "$HOME/.pi" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 | `programs.nwrap.packages` | list of packages | `[ ]` | Extra packages installed into the sandbox base profile (may include `activation` scripts). |
 | `programs.nwrap.interactiveShell` | package | `pkgs.bashInteractive` | Shell started when `nwrap` is invoked without a command. |
 | `programs.nwrap.trustedDirectories` | list of strings | `[ ]` | Absolute glob patterns allowing the automatic read-write bind of the working directory. |
-| `programs.nwrap.mounts` | list of strings | `[ ]` | Default bind mounts applied on every run (before CLI `--mount` flags). |
+| `programs.nwrap.mounts` | list of strings | `[ ]` | Default mounts applied on every run (before CLI `--mount` flags). |
 | `programs.nwrap.containers` | bool | `false` | Enable rootless container runtime support by default. CLI `--containers`/`--no-containers` overrides. |
 | `programs.nwrap.env` | attrset of strings | `{ }` | Default environment variables set inside the sandbox (CLI `--env` overrides). |
 | `programs.nwrap.package` | package | `nwrap` | Override the `nwrap` binary package. |

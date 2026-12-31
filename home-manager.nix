@@ -61,7 +61,7 @@ in
     mounts = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Bind mount specs in HOST:CONTAINER[:ro|rw] form; CONTAINER[:ro|rw] mounts the same host path.";
+      description = "Mount specs in HOST:CONTAINER[:ro|rw|ro+w] form; CONTAINER[:ro|rw|ro+w] mounts the same host path. ro+w uses a temporary writable overlay.";
     };
     containers = lib.mkOption {
       type = lib.types.bool;

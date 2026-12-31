@@ -128,7 +128,7 @@ host nwrap
   +-- nwrap-helper (fd 3 -> /run/nwrap/helper)
   +-- nwrap-shim   (fd 4 -> /run/nwrap/shim)
   `-- host unshare --map-auto --map-user=<uid> --map-group=<gid> --setuid=0 --setgid=0
-        `-- bwrap ... -- /run/nwrap/helper --entry <private-home-dirs> -- <payload>
+        `-- bwrap ... -- /run/nwrap/helper --entry <private-home-dirs...> -- <overlay-dirs...> -- <payload...>
               `-- /run/nwrap/profile/enter
                     |-- activate (capabilities dropped)
                     `-- payload as <uid>/<gid> (capabilities cleared)
@@ -138,8 +138,9 @@ host nwrap
 ```
 
 1. The host launcher opens `nwrap-helper` on fd 3 and `nwrap-shim` on fd 4
-   through the profile's `/run/nwrap/profile/bin/sh`, then `exec`s `unshare`
-   and `bwrap`. Without container support it invokes `unshare` directly.
+   through the base profile's `bin/sh`, then execs `unshare` and `bwrap`.
+   Without container support the launcher invokes `unshare` directly. See the
+   [launch pipeline](architecture.md#namespaces-privileges-and-activation).
 2. `bwrap` mounts the helper and shim read-only from those file descriptors at
    `/run/nwrap/helper` and `/run/nwrap/shim`. The entry helper runs as root in
    the outer sandbox user namespace (host subordinate UID/GID, not host root).
@@ -149,9 +150,10 @@ host nwrap
    socket and setting its mode to `0666`. Only then does the helper exec
    `/run/nwrap/profile/enter`. If setup fails or readiness takes more than five
    seconds, nwrap reports the error and does not run the payload.
-4. The profile entry gives the invoking user ownership of the private tmpfs
-   home directories, runs activation with all capabilities dropped, then drops
-   to the invoking user's UID/GID with no capabilities and `no-new-privs`.
+4. The profile entry gives the invoking user ownership of verified private tmpfs
+   home directories and visible `--tmp-overlay` roots, runs activation with all
+   capabilities dropped, then drops to the invoking user's UID/GID with no
+   capabilities and `no-new-privs`.
 5. When Podman (or another nested runtime) calls `newuidmap`/`newgidmap`, the
    shim parses the standard arguments and sends one newline-terminated JSON
    request over the Unix socket. The broker replies with `OK` or `ERR <message>`,

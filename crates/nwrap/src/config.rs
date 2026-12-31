@@ -159,7 +159,16 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
         env.insert(key.clone(), value.clone());
     }
 
-    let reserved = reserved_from_profile(&raw.base)?;
+    // Pin an existing profile generation before reading its metadata or running its tools.
+    let base = match raw.base.canonicalize() {
+        Ok(base) => base,
+        // Missing profiles are reported by the host preflight.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => raw.base,
+        Err(err) => {
+            return Err(err).with_context(|| format!("cannot resolve {}", raw.base.display()));
+        }
+    };
+    let reserved = reserved_from_profile(&base)?;
     for key in env.keys() {
         if reserved.contains(key) {
             bail!("`{key}` is set by the sandbox base and cannot be overridden");
@@ -175,7 +184,7 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
     };
 
     Ok(Config {
-        base: raw.base,
+        base,
         trusted_directories,
         mounts,
         env,
@@ -261,11 +270,11 @@ mod tests {
         let (cwd, cfg) = test_paths(&root);
         write(
             &cfg,
-            r#"{"base": "/nix/store/base-profile", "mounts": ["/cfg:/cfg:ro"], "env": {"BOTH": "config", "ONLY_CONFIG": "1"}}"#,
+            r#"{"base": "/nix/store/base-profile", "mounts": ["/cfg:/cfg:ro+w"], "env": {"BOTH": "config", "ONLY_CONFIG": "1"}}"#,
         );
 
         let options = Options {
-            mounts: vec!["/cli:/cli".to_string(), "data:/data".to_string()],
+            mounts: vec!["/cli:/cli".to_string(), "data:/data:ro+w".to_string()],
             env: vec![
                 ("BOTH".to_string(), "cli".to_string()),
                 ("ONLY_CLI".to_string(), "1".to_string()),
@@ -279,12 +288,12 @@ mod tests {
         assert_eq!(
             loaded.mounts,
             vec![
-                mount("/cfg", "/cfg", Mode::ReadOnly),
+                mount("/cfg", "/cfg", Mode::TemporaryOverlay),
                 mount("/cli", "/cli", Mode::ReadWrite),
                 mount(
                     &cwd.join("data").to_string_lossy(),
                     "/data",
-                    Mode::ReadWrite
+                    Mode::TemporaryOverlay
                 ),
             ]
         );

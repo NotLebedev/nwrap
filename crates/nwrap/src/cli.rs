@@ -16,8 +16,8 @@ pub struct Options {
     /// Allow the automatic read-write bind of an unlisted working directory for this run
     #[arg(long)]
     pub allow_untrusted_workspace: bool,
-    /// Bind mount HOST:CONTAINER[:ro|rw], or CONTAINER[:ro|rw] to mount that
-    /// host path at the same path inside the sandbox; repeatable
+    /// Mount HOST:CONTAINER[:ro|rw|ro+w], or CONTAINER[:ro|rw|ro+w] in place;
+    /// repeatable. ro+w gives a directory a temporary writable overlay
     #[arg(short = 'm', long = "mount", value_name = "SPEC")]
     pub mounts: Vec<String>,
 

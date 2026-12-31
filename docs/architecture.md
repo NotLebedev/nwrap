@@ -24,7 +24,7 @@ remaining files.
 | `/bin/sh`, `/usr/bin/env` | symlinks to `/run/nwrap/profile/bin/{sh,env}` | — | launcher |
 | `/etc` | directory in root tmpfs, populated by activation | rw | launcher + activation |
 | `/etc/hosts`, `/etc/resolv.conf` | host files (when present) | ro | launcher |
-| user mounts | host files or directories | rw/ro | config, `--mount` |
+| user mounts | host paths; `ro+w` adds a private tmpfs upper layer | rw/ro/ro+w | config, `--mount` |
 
 When container support is enabled (config `"containers": true` or `--containers`),
 additional paths are available: `/etc/subuid` and `/etc/subgid`,
@@ -39,18 +39,29 @@ for shebang compatibility.
 
 ## Namespaces, privileges, and activation
 
-1. `unshare --user --map-auto` enters a user namespace where container uid 0
-   maps to the invoking user's first subordinate ID (`/etc/subuid`,
-   `/etc/subgid`) and the invoking user maps back to their own host UID/GID.
-   This requires privileged `newuidmap` and `newgidmap` helpers.
-2. `bwrap` adds PID, IPC, UTS, and (where supported) cgroup namespaces with
+1. On the host, `nwrap` loads the config and CLI, resolves the base profile,
+   checks host prerequisites (terminal, Nix daemon socket and mapping helpers),
+   and validates one ordered mount plan. It translates that plan into Bubblewrap
+   arguments. In container mode, it starts the profile's `bin/sh` to open the
+   installed `nwrap-helper` and `nwrap-shim` on fds 3 and 4, then exec `unshare`.
+   Otherwise it starts the profile's `bin/unshare` directly.
+2. `unshare --map-auto --map-user=UID --map-group=GID --setuid=0 --setgid=0`
+   uses `newuidmap` and `newgidmap` to set up the outer user namespace. Namespace
+   root maps to the first host subordinate UID/GID, not host root, while the
+   invoking UID/GID still maps to itself. `unshare` execs the profile's `bwrap`
+   directly.
+3. `bwrap` adds PID, IPC, UTS, and (where supported) cgroup namespaces with
    `--die-with-parent`, leaving networking shared.
-3. The environment is cleared (`--clearenv`) and rebuilt from config/`--env`
-   variables (plus `TERM` when both stdin and stdout are terminals).
-4. With container support enabled, the launcher opens the sibling binaries
-   from its own install directory and mounts them at `/run/nwrap/helper` and
-   `/run/nwrap/shim`. `bwrap` then executes
-   `/run/nwrap/helper --entry <private-home-dirs> -- <payload>`. The helper:
+   It applies the ordered mount plan and clears the environment (`--clearenv`),
+   rebuilding it from config and `--env` variables (plus `TERM` when stdin and
+   stdout are terminals).
+   Config and `--env` are trusted input: the variables intentionally reach the
+   trusted profile entry script before it drops privileges. Activation separately
+   runs with a fixed environment.
+4. In container mode, `bwrap` mounts the inherited binaries read-only at
+   `/run/nwrap/helper` and `/run/nwrap/shim`, then runs
+   `/run/nwrap/helper --entry <private-home-dirs...> -- <overlay-dirs...> -- <payload...>`.
+   The helper:
    - writes the guest subordinate-ID files from the actual outer maps;
    - creates `/run/nwrap/bin/newuidmap` and `/run/nwrap/bin/newgidmap` symlinks
      to `/run/nwrap/shim`;
@@ -71,6 +82,8 @@ for shebang compatibility.
    - Verifies that the listed private home directories still live on the root
      tmpfs and gives the invoking UID/GID ownership of just those directories.
      It does not recursively change ownership or touch host-backed mounts.
+   - Verifies each listed temporary overlay root and hands it to the invoking
+     UID/GID with mode `0700`. See [Temporary overlays](#temporary-overlays).
    - Runs `/run/nwrap/profile/activate` via `setpriv` with zero capabilities,
      `no-new-privs`, and a fixed environment (`PATH="$profile/bin"`,
      `HOME=/root`), redirecting output to stderr. Failure exits with code `66`.
@@ -87,11 +100,30 @@ for shebang compatibility.
      termination. Only a JSON boolean `trusted: false` lets the script exec
      the command or default shell.
 
-Before namespace setup, the launcher checks the host terminal setting, the
-canonical Nix daemon socket, the base profile, and the mapping helpers. `unshare`
-and Bubblewrap then exercise the required kernel features directly. Their errors
-abort startup before activation or the payload. Cgroup isolation is best-effort;
-container-only mounts and the mapping broker are only set up in container mode.
+Namespace setup and mount errors abort launch before activation or the payload.
+Cgroup isolation is best-effort; the mapping broker and container-only mounts
+are only set up in container mode.
+
+## Temporary overlays
+
+1. **Plan on the host.** The launcher checks that each `:ro+w` source is a
+   directory the invoking user can read and search. As with ordinary binds,
+   the source can change between validation and Bubblewrap opening it. Each
+   overlay emits `--overlay-src HOST --tmp-overlay DEST` in plan order.
+2. **Mount in Bubblewrap.** Bubblewrap creates the overlay with a private tmpfs
+   for its upper layer and work directory. Neither backing directory is exposed
+   in the sandbox. Later binds can mount inside an overlay or cover it entirely;
+   the launcher passes only uncovered roots to `enter`.
+3. **Hand off in `enter`.** Before activation, `enter` checks the destination
+   for symlinks, opens it, and identifies the pinned mount in the kernel mount
+   table through procfs. It requires a namespace-root-owned mount root with the
+   filesystem type and upper directory expected from `--tmp-overlay`. If any
+   check fails, launch stops. Otherwise it gives the invoking UID/GID ownership
+   and sets mode `0700` through the same FD, then closes it. A host-backed
+   ancestor moving during startup cannot redirect those changes. The handoff
+   affects only the overlay's upper root, not the host directory. Existing
+   lower entries retain their permissions; changes made through the overlay
+   are discarded when the sandbox exits.
 
 ## Base profile contract
 
@@ -104,16 +136,16 @@ container-only mounts and the mapping broker are only set up in container mode.
   `bin/unshare` directly.
 - `etc/` — entries symlinked into `/etc` during activation (e.g.,
   `etc/ssl/certs`).
-- `enter` — executable sandbox entrypoint. Its arguments are private HOME
-  directories, a `--` separator, and the payload command and arguments.
+- `enter` — trusted executable sandbox entrypoint. Its argument order is
+  `<private-home-dirs...> -- <overlay-dirs...> -- <payload...>`.
 - `check-nix-and-exec` — executable invoked by `enter` after dropping
   privileges. It execs the command only after verifying daemon trust.
 - `shell` — executable (or symlink to executable) default interactive shell.
 - `reserved-env` *(optional)* — newline-separated variable names that users may
   not override via config or `--env`.
 
-Older standalone profiles without `enter` and `check-nix-and-exec` must be
-rebuilt with the current `lib.buildSandbox`.
+Rebuild the base profile alongside the launcher with the current `lib.buildSandbox`;
+internal entrypoint arguments are not compatible across revisions.
 
 `lib.buildSandbox` (`lib/build-sandbox.nix`) produces a conformant profile
 containing Bash, bubblewrap, Nix, coreutils, findutils, GNU grep/sed, `cacert`,
@@ -131,11 +163,10 @@ container support is enabled.
 
 ## Development & testing
 
-`crates/nwrap` builds the launcher. `crates/nwrap-containers` builds the
-mapping helper and shim; its Rust library is shared only by those two binaries.
-The launcher and container tools have no Rust dependency on each other. The
-Nix package installs all three executables together in `bin/`, where the
-launcher can find its siblings when container support is enabled.
+`crates/nwrap` builds the launcher. `crates/nwrap-containers` builds the mapping
+helper and shim and contains a Rust library shared only by those two binaries.
+The Nix package installs all three executables in the same `bin/`; the launcher
+finds the helper and shim next to itself.
 
 Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
 `bubblewrap`, and `just`; `nix` comes from the host `PATH`).
@@ -147,7 +178,7 @@ just nix-check         # run flake checks (format, lints, tests)
 just nix-build         # build ./result/bin/nwrap (LTO, stripped)
 ```
 
-`just test-integration` builds all three binaries, then runs the launcher’s
+`just test-integration` builds all workspace binaries, then runs the launcher’s
 end-to-end tests in `crates/nwrap/tests/integration.rs`. The tests are ignored by
 default and print a `SKIP:` line if host prerequisites are missing. See
 [`crates/nwrap/tests/fixtures/README.md`](../crates/nwrap/tests/fixtures/README.md)
