@@ -31,10 +31,21 @@ let
     "NWRAP_USER"
   ]
   ++ builtins.attrNames fixedEnv;
-  exports =
-    values:
-    lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") values;
+  fixedEnvExports = lib.concatMapAttrsStringSep "\n    " (
+    name: value: "export ${name}=${lib.escapeShellArg value}"
+  ) fixedEnv;
   shellExe = lib.getExe interactiveShell;
+
+  stat = lib.getExe' pkgs.coreutils-full "stat";
+  realpath = lib.getExe' pkgs.coreutils-full "realpath";
+  chown = lib.getExe' pkgs.coreutils-full "chown";
+  chmod = lib.getExe' pkgs.coreutils-full "chmod";
+  env = lib.getExe' pkgs.coreutils-full "env";
+  findmnt = lib.getExe' pkgs.util-linux "findmnt";
+  setpriv = lib.getExe' pkgs.util-linux "setpriv";
+  timeout = lib.getExe' pkgs.coreutils-full "timeout";
+  nix = lib.getExe' pkgs.nix "nix";
+  jq = lib.getExe pkgs.jq;
 
   # Use the same policy and short-name aliases as NixOS, without host settings.
   containerConfigFiles = pkgs.linkFarm "nwrap-container-config" (
@@ -54,18 +65,11 @@ let
   # Run package activation scripts in package-name order. Validate them while
   # building the profile so malformed packages do not fail only at startup.
   activationScripts = map (package: package.activation) (
-    lib.sort (left: right: left.name < right.name) (
+    lib.sortOn (package: package.name) (
       builtins.filter (package: package ? activation && package.activation != null) packages
     )
   );
-  activationChecks = ''
-    for script in ${lib.escapeShellArgs activationScripts}; do
-      if [ ! -f "$script" ] || [ ! -x "$script" ]; then
-        echo "buildSandbox: activation $script must be an executable regular file" >&2
-        exit 1
-      fi
-    done
-  '';
+
   # Runs as container root without capabilities: make the profile's /etc entries
   # visible, provide the identity database the sandbox lacks, then run the
   # packages' activation scripts. It owns the tmpfs root, so it can write /etc
@@ -87,11 +91,9 @@ let
     # /etc/resolv.conf come from the host.
     for source in "$profile"/etc/*; do
       [ -e "$source" ] || continue
-      name=$(basename "$source")
-      if [ -e "/etc/$name" ] || [ -L "/etc/$name" ]; then
-        continue
-      fi
-      ln -s "$source" "/etc/$name"
+      target=/etc/$(basename "$source")
+      [[ -e $target || -L $target ]] && continue
+      ln -s "$source" "$target"
     done
 
     # The sandbox has no NSS database. Describe the only two identities that
@@ -118,17 +120,17 @@ let
 
     # Ignore per-user and system Nix settings for this query. It must check
     # nwrap's shared daemon, even if the payload config selects another store.
-    info=$(${lib.getExe' pkgs.coreutils-full "env"} -i \
+    info=$(${env} -i \
       NIX_REMOTE=daemon NIX_DAEMON_SOCKET_PATH=${daemonSocket} \
       NIX_CONF_DIR=/dev/null NIX_USER_CONF_FILES=/dev/null \
-      ${lib.getExe' pkgs.coreutils-full "timeout"} --kill-after=1s 5s \
-      ${lib.getExe' pkgs.nix "nix"} --extra-experimental-features nix-command store info --json </dev/null) || {
+      ${timeout} --kill-after=1s 5s \
+      ${nix} --extra-experimental-features nix-command store info --json </dev/null) || {
       case $? in
         124|137) refuse 'Nix daemon trust check timed out' ;;
         *) refuse 'could not query the local Nix daemon' ;;
       esac
     }
-    trust=$(printf '%s' "$info" | ${lib.getExe pkgs.jq} -cs \
+    trust=$(printf '%s' "$info" | ${jq} -cs \
       'if length == 1 and (.[0] | type) == "object" then .[0].trusted else null end') \
       || refuse 'could not read the Nix daemon trust result'
     case $trust in
@@ -149,22 +151,22 @@ let
 
     # The launcher skips directories hidden by later binds. Before chowning
     # each remaining directory, check that it still lives on the root tmpfs.
-    root_dev=$(${lib.getExe' pkgs.coreutils-full "stat"} -c %d /)
+    root_dev=$(${stat} -c %d /)
     while [ "$1" != -- ]; do
       if [ ! -d "$1" ] || [ -L "$1" ] ||
-         [ "$(${lib.getExe' pkgs.coreutils-full "stat"} -c %d -- "$1")" != "$root_dev" ]; then
+         [ "$(${stat} -c %d -- "$1")" != "$root_dev" ]; then
         printf 'nwrap: not a private home directory: %s\n' "$1" >&2
         exit 1
       fi
-      ${lib.getExe' pkgs.coreutils-full "chown"} --no-dereference -- "$uid:$gid" "$1"
+      ${chown} --no-dereference -- "$uid:$gid" "$1"
       shift
     done
     shift
 
     own_overlay() (
       [ -d "$1" ] && [ ! -L "$1" ] || return 1
-      IFS= read -r -d "" target < <(${lib.getExe' pkgs.coreutils-full "realpath"} -ez -- "$1") || return 1
-      IFS= read -r -d "" lexical < <(${lib.getExe' pkgs.coreutils-full "realpath"} -sz -- "$1") || return 1
+      IFS= read -r -d "" target < <(${realpath} -ez -- "$1") || return 1
+      IFS= read -r -d "" lexical < <(${realpath} -sz -- "$1") || return 1
       [ "$target" = "$lexical" ] || return 1
 
       # Keep the checked inode even if a host-backed ancestor moves. The
@@ -172,14 +174,13 @@ let
       exec {fd}<"$target/." || return 1
       pinned=/proc/self/fd/$fd
       fdinfo=/proc/self/fdinfo/$fd
-      [ "$(${lib.getExe' pkgs.coreutils-full "stat"} -f -c %T -- \
-        /proc /proc/self/fd "$fdinfo" /proc/self/mountinfo)" = $'proc\nproc\nproc\nproc' ] || return 1
-      [ -d "$pinned" ] || return 1
-      [ "$(${lib.getExe' pkgs.coreutils-full "stat"} -Lc '%u:%g' -- "$pinned")" = '0:0' ] || return 1
+      [ "$(${stat} -f -c %T -- /proc /proc/self/fd "$fdinfo" /proc/self/mountinfo)" \
+        = $'proc\nproc\nproc\nproc' ] || return 1
+      [ "$(${stat} -Lc '%u:%g' -- "$pinned")" = '0:0' ] || return 1
       # The private overlay is a different filesystem from its parent. A
       # subdirectory has the same mount ID as the root, but not this boundary.
-      device=$(${lib.getExe' pkgs.coreutils-full "stat"} -Lc %d -- "$pinned") || return 1
-      parent_device=$(${lib.getExe' pkgs.coreutils-full "stat"} -Lc %d -- "$pinned/..") || return 1
+      device=$(${stat} -Lc %d -- "$pinned") || return 1
+      parent_device=$(${stat} -Lc %d -- "$pinned/..") || return 1
       [ "$device" != "$parent_device" ] || return 1
       mount_id=
       while read -r key value; do
@@ -189,7 +190,7 @@ let
         fi
       done < "$fdinfo"
       [[ $mount_id =~ ^[0-9]+$ ]] || return 1
-      mnt=$(${lib.getExe' pkgs.coreutils-full "env"} -i ${lib.getExe' pkgs.util-linux "findmnt"} \
+      mnt=$(${env} -i ${findmnt} \
         -krn -o FSTYPE,FSROOT,FS-OPTIONS --id "$mount_id" --mountpoint "$target") || return 1
       case "$mnt" in
         overlay\ /\ *,upperdir=/tmp-overlay-upper-*) ;;
@@ -197,9 +198,8 @@ let
       esac
       # Follow the FD magic link as an intermediate component, not a mutable
       # destination path. The final component (.) is the pinned directory.
-      ${lib.getExe' pkgs.coreutils-full "chown"} --no-dereference -- "$uid:$gid" "$pinned/." || return 1
-      ${lib.getExe' pkgs.coreutils-full "chmod"} 0700 -- "$pinned/." || return 1
-      exec {fd}<&-
+      ${chown} --no-dereference -- "$uid:$gid" "$pinned/." || return 1
+      ${chmod} 0700 -- "$pinned/." || return 1
     )
 
     while [ "$1" != -- ]; do
@@ -215,10 +215,10 @@ let
     # repository's configuration cannot steer it or bypass file permissions.
     # Its stdin/stdout stay apart from the payload's; a failure is reported with
     # its own exit code.
-    if ! env -i PATH="$profile/bin" HOME=/root \
+    if ! ${env} -i PATH="$profile/bin" HOME=/root \
       NWRAP_UID="$uid" NWRAP_GID="$gid" NWRAP_USER="''${NWRAP_USER:-}" \
       NWRAP_HOME="$home" \
-      ${lib.getExe' pkgs.util-linux "setpriv"} \
+      ${setpriv} \
       --reuid 0 --regid 0 --clear-groups \
       --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
       "$profile"/activate </dev/null >&2; then
@@ -226,43 +226,46 @@ let
     fi
 
     unset NWRAP_UID NWRAP_GID NWRAP_USER
-    ${builtins.concatStringsSep "\n    " (exports fixedEnv)}
-    exec "$profile"/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups \
+    ${fixedEnvExports}
+    exec ${setpriv} --reuid "$uid" --regid "$gid" --clear-groups \
       --bounding-set=-all --no-new-privs -- "$profile"/check-nix-and-exec "$@"
   '';
-
-  self = pkgs.buildEnv {
-    name = "nwrap-sandbox-base";
-    paths = [
-      pkgs.bashInteractive
-      pkgs.bubblewrap
-      pkgs.coreutils-full
-      pkgs.findutils
-      pkgs.gnugrep
-      pkgs.gnused
-      pkgs.nix
-      pkgs.cacert
-      pkgs.util-linux
-      containerConfigFiles
-    ]
-    ++ packages
-    ++ [ interactiveShell ];
-    pathsToLink = [
-      "/bin"
-      "/etc"
-    ];
-    postBuild = ''
-      ${activationChecks}
-      if [ ! -d "$out/etc/containers" ]; then
-        echo "buildSandbox: containersConfig must point to a directory" >&2
+in
+pkgs.buildEnv {
+  name = "nwrap-sandbox-base";
+  paths = [
+    pkgs.bashInteractive
+    pkgs.bubblewrap
+    pkgs.coreutils-full
+    pkgs.findutils
+    pkgs.gnugrep
+    pkgs.gnused
+    pkgs.nix
+    pkgs.cacert
+    pkgs.util-linux
+    containerConfigFiles
+  ]
+  ++ packages
+  ++ [ interactiveShell ];
+  pathsToLink = [
+    "/bin"
+    "/etc"
+  ];
+  postBuild = ''
+    for script in ${lib.escapeShellArgs activationScripts}; do
+      if [ ! -f "$script" ] || [ ! -x "$script" ]; then
+        echo "buildSandbox: activation $script must be an executable regular file" >&2
         exit 1
       fi
-      install -m755 ${activate} "$out/activate"
-      install -m755 ${enter} "$out/enter"
-      install -m755 ${checkNixAndExec} "$out/check-nix-and-exec"
-      ln -sf ${shellExe} "$out/shell"
-      printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
-    '';
-  };
-in
-self
+    done
+    if [ ! -d "$out/etc/containers" ]; then
+      echo "buildSandbox: containersConfig must point to a directory" >&2
+      exit 1
+    fi
+    install -m755 ${activate} "$out/activate"
+    install -m755 ${enter} "$out/enter"
+    install -m755 ${checkNixAndExec} "$out/check-nix-and-exec"
+    ln -sf ${shellExe} "$out/shell"
+    printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
+  '';
+}
