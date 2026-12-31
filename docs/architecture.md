@@ -144,8 +144,9 @@ are only set up in container mode.
 - `reserved-env` *(optional)* — newline-separated variable names that users may
   not override via config or `--env`.
 
-Rebuild the base profile alongside the launcher with the current `lib.buildSandbox`;
-internal entrypoint arguments are not compatible across revisions.
+The launcher, base profile, and helpers are designed to run from the same
+revision. Rebuild the base profile alongside the launcher with the current
+`lib.buildSandbox`; internal interfaces are not compatible across revisions.
 
 `lib.buildSandbox` (`lib/build-sandbox.nix`) produces a conformant profile
 containing Bash, bubblewrap, Nix, coreutils, findutils, GNU grep/sed, `cacert`,
@@ -163,10 +164,12 @@ container support is enabled.
 
 ## Development & testing
 
-`crates/nwrap` builds the launcher. `crates/nwrap-containers` builds the mapping
-helper and shim and contains a Rust library shared only by those two binaries.
-The Nix package installs all three executables in the same `bin/`; the launcher
-finds the helper and shim next to itself.
+`crates/nwrap` builds the user-facing CLI and launch planner. Keep helper
+protocols in sibling executables rather than adding hidden launcher modes.
+`crates/nwrap-containers` builds the mapping helper and shim and contains a Rust
+library shared only by those two binaries. The Nix package installs all three
+executables in the same `bin/`; the launcher finds the helper and shim next to
+itself.
 
 Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
 `bubblewrap`, and `just`; `nix` comes from the host `PATH`).
