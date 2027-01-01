@@ -2,9 +2,9 @@
 //!
 //! Reads `$XDG_CONFIG_HOME/nwrap/config.json` (or `--config`), applies CLI
 //! overrides (mounts append, env values override), and rejects environment
-//! variables reserved by the base profile's `reserved-env` file.
+//! variables reserved by nwrap, independently of the selected profile.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -93,23 +93,6 @@ fn validate_env_name(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read variable names the base profile forbids overriding (`<base>/reserved-env`).
-/// Profiles without that file simply reserve nothing.
-fn reserved_from_profile(base: &Path) -> Result<BTreeSet<String>> {
-    let path = base.join("reserved-env");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
-    };
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect())
-}
-
 pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Config> {
     let path = match &options.config {
         Some(custom) if custom.is_absolute() => custom.clone(),
@@ -149,17 +132,16 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
         mounts.push(mount::parse_spec(spec, Some(cwd))?);
     }
 
-    let mut env = BTreeMap::new();
-    for (key, value) in raw.env {
-        validate_env_name(&key)?;
-        env.insert(key, value);
-    }
-    for (key, value) in &options.env {
+    let mut env = raw.env;
+    env.extend(options.env.iter().cloned());
+    for key in env.keys() {
         validate_env_name(key)?;
-        env.insert(key.clone(), value.clone());
+        if nwrap_env::is_reserved(key) {
+            bail!("`{key}` is reserved by nwrap and cannot be overridden");
+        }
     }
 
-    // Pin an existing profile generation before reading its metadata or running its tools.
+    // Pin an existing profile generation before running its tools.
     let base = match raw.base.canonicalize() {
         Ok(base) => base,
         // Missing profiles are reported by the host preflight.
@@ -168,12 +150,6 @@ pub fn load(options: &Options, cwd: &Path, default_config: &Path) -> Result<Conf
             return Err(err).with_context(|| format!("cannot resolve {}", raw.base.display()));
         }
     };
-    let reserved = reserved_from_profile(&base)?;
-    for key in env.keys() {
-        if reserved.contains(key) {
-            bail!("`{key}` is set by the sandbox base and cannot be overridden");
-        }
-    }
 
     let containers = if options.containers {
         true
@@ -332,23 +308,22 @@ mod tests {
     }
 
     #[test]
-    fn reserved_env_from_profile_is_rejected() {
+    fn reserved_environment_is_rejected_for_any_profile() {
         let root = tempfile::tempdir().expect("temp dir");
         let (cwd, cfg) = test_paths(&root);
-        let base = root.path().join("profile");
-        write(&base.join("reserved-env"), "PATH\nHOME\nNWRAP_UID\n");
-        write(
-            &cfg,
-            &format!(
-                r#"{{"base": "{}", "env": {{"HOME": "/tmp"}}}}"#,
-                base.display()
-            ),
-        );
-
-        assert_err(
-            &load(&Options::default(), &cwd, &cfg),
-            "set by the sandbox base",
-        );
+        for key in ["PATH", "HOME", "NWRAP_UID", "NWRAP_GID", "NWRAP_USER"]
+            .into_iter()
+            .chain(nwrap_env::FIXED_ENV.iter().map(|&(key, _)| key))
+        {
+            write(
+                &cfg,
+                &serde_json::json!({"base": "/custom/profile", "env": {key: "value"}}).to_string(),
+            );
+            assert_err(
+                &load(&Options::default(), &cwd, &cfg),
+                &format!("`{key}` is reserved by nwrap"),
+            );
+        }
     }
 
     #[test]

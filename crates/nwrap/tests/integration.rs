@@ -59,6 +59,21 @@ fn unknown_config_keys_are_rejected() {
 }
 
 #[test]
+fn cli_cannot_override_the_fixed_environment() {
+    let dir = tempdir().expect("temp dir");
+    let config = dir.path().join("config.json");
+    fs::write(&config, r#"{"base":"/custom/profile"}"#).expect("write config");
+    let out = Command::new(bin_path())
+        .args(["--config", path_str(&config), "--env", "NIX_REMOTE=local"])
+        .output()
+        .expect("run nwrap");
+
+    assert_exit(&out, 1);
+    let err = stderr(&out);
+    assert!(err.contains("`NIX_REMOTE` is reserved by nwrap"), "{err}");
+}
+
+#[test]
 fn invalid_trusted_directories_are_config_errors_even_with_override() {
     let dir = tempdir().expect("temp dir");
     let config = dir.path().join("config.json");
@@ -177,6 +192,10 @@ fn base_profile_supplies_tools_and_environment() {
         "test \"$(command -v nix)\" = /run/nwrap/profile/bin/nix; ",
         "test \"$NIX_REMOTE\" = daemon; ",
         "test \"$TMPDIR\" = /tmp; ",
+        "test \"$NIX_CONFIG\" = 'experimental-features = nix-command flakes'; ",
+        "test -s \"$SSL_CERT_FILE\"; ",
+        "test \"$NIX_SSL_CERT_FILE\" = \"$SSL_CERT_FILE\"; ",
+        "test \"$NODE_EXTRA_CA_CERTS\" = \"$SSL_CERT_FILE\"; ",
         "test -d /etc/ssl/certs; ",
         "test -s /etc/containers/policy.json; ",
         "grep -Fq 'docker.io/library/alpine' /etc/containers/registries.conf.d/000-shortnames.conf; ",
@@ -834,33 +853,6 @@ fn user_config_is_discovered() {
 
     assert_exit(&out, 0);
     assert_eq!(stdout(&out), "from-user-config|hello from the fixture");
-}
-
-#[test]
-#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn config_rejects_base_reserved_environment() {
-    let Some(run) = SandboxRun::start() else {
-        return;
-    };
-    let dir = tempdir().expect("config directory");
-    let config = dir.path().join("bad.json");
-    fs::write(
-        &config,
-        format!(
-            r#"{{"base": "{}", "env": {{"HOME": "/tmp"}}}}"#,
-            run.sandbox.base.display()
-        ),
-    )
-    .expect("write the config");
-
-    let out = run.nwrap(&["--config", path_str(&config), "--", "true"]);
-
-    assert_exit(&out, 1);
-    assert!(
-        stderr(&out).contains("set by the sandbox base"),
-        "{}",
-        stderr(&out)
-    );
 }
 
 #[test]

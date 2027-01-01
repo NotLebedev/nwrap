@@ -192,6 +192,7 @@ dependencies = [
  "anyhow",
  "clap",
  "glob",
+ "nwrap-env",
  "rustix",
  "serde",
  "serde_json",
@@ -216,11 +217,14 @@ name = "nwrap-enter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nwrap-env",
  "rustix",
- "serde",
- "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "nwrap-env"
+version = "0.1.0"
 
 [[package]]
 name = "once_cell"

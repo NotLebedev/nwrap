@@ -10,6 +10,7 @@ description = "Run commands in a Nix-enabled, disposable-home bubblewrap sandbox
 anyhow.workspace = true
 clap.workspace = true
 glob.workspace = true
+nwrap-env.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "nwrap-env"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Sandbox environment policy shared by nwrap and nwrap-enter"
+
+[lints]
+workspace = true

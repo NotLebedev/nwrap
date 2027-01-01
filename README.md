@@ -118,7 +118,7 @@ nwrap -m "$HOME/.pi:ro+w" -m /tmp/cache:/cache:ro -e EDITOR=vim -- env
 |---|---|
 | `--allow-untrusted-workspace` | Mount the resolved working directory read-write for this run even if it is not in the trusted list. |
 | `-m`, `--mount <SPEC>` | Extra mount (repeatable). Forms: `HOST:CONTAINER[:ro\|rw\|ro+w]` or `CONTAINER[:ro\|rw\|ro+w]` (same path on host and in sandbox). Default is `rw`; `ro+w` gives a directory a temporary writable overlay. |
-| `-e`, `--env <KEY=VALUE>` | Extra environment variable (repeatable). Overrides configured values; names reserved by the base profile are rejected. |
+| `-e`, `--env <KEY=VALUE>` | Extra environment variable (repeatable). Overrides configured values; names reserved by nwrap are rejected. |
 | `--containers` | Enable rootless container runtime support for this run (overrides `containers` in config; helper/shim binaries, filtered subordinate IDs, and container mounts). |
 | `--no-containers` | Disable rootless container runtime support for this run (overrides `containers` in config). |
 | `--config <PATH>` | Alternate config file path (overrides the Home Manager-managed config). |

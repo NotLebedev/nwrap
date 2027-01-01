@@ -216,7 +216,7 @@ rebuilt from:
 1. `TERM` from the host, only when both stdin and stdout are terminals.
 2. Variables from `programs.nwrap.env`.
 3. Variables from CLI `-e`/`--env KEY=VALUE` (overrides configured values).
-4. Fixed variables exported by the base profile during entry.
+4. Fixed variables set by `nwrap-enter` before the daemon check and payload.
 
 Config and `--env` are trusted launcher input. Their variables intentionally
 reach the trusted profile `enter` executable before it drops namespace-root
@@ -224,9 +224,8 @@ privileges, so custom entry scripts can receive settings this way. Package
 activation scripts are separate and run with the clean environment described
 above.
 
-Setting any variable listed in the base profile's `reserved-env` file via config
-or `--env` is rejected before launch. For profiles built with
-`lib.buildSandbox`, the reserved names are:
+`nwrap` rejects attempts to set the following names via config or `--env`
+before launch.
 
 - `PATH`, `HOME`, `TMPDIR`
 - `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`

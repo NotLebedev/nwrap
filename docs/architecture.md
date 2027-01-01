@@ -144,7 +144,7 @@ sandbox configuration, including replacing symlinks in `/etc`.
 `nwrap` does not build anything itself; it mounts the directory from `base` in
 `config.json` at `/run/nwrap/profile` and expects:
 
-- `bin/` — tools added to `PATH`, including `bwrap`, `unshare`, `setpriv`, `sh`,
+- `bin/` — tools added to `PATH`, including `bwrap`, `unshare`, `sh`,
   `env`, and `nix`. With container support enabled, the launcher invokes `bin/sh`
   to open the helper and shim binaries on fds 3 and 4; without it, it runs
   `bin/unshare` directly.
@@ -152,14 +152,10 @@ sandbox configuration, including replacing symlinks in `/etc`.
   `etc/ssl/certs`).
 - `enter` — trusted executable sandbox entrypoint. Its argument order is
   `<private-home-dirs...> -- <overlay-dirs...> -- <payload...>`.
-  The Rust entrypoint reads `enter.json` from the read-only profile for the
-  absolute `setpriv` and `findmnt` paths and the fixed payload environment.
 - `activate` — capability-free setup program run before switching to the user.
 - `check-nix-and-exec` — executable invoked by `enter` after dropping
   privileges. It execs the command only after verifying daemon trust.
 - `shell` — executable (or symlink to executable) default interactive shell.
-- `reserved-env` *(optional)* — newline-separated variable names that users may
-  not override via config or `--env`.
 
 The launcher, base profile, and helpers are designed to run from the same
 revision. Rebuild the base profile alongside the launcher with the current
@@ -171,13 +167,10 @@ containing Bash, bubblewrap, Nix, coreutils, findutils, GNU grep/sed, `cacert`,
 package in `packages` may define an `activation` attribute pointing to an
 executable script (validated at build time and run during activation).
 
-Fixed variables listed in `reserved-env` by `lib.buildSandbox`: `PATH`, `HOME`,
-`NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`,
-`NIX_CONFIG`, `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `TMPDIR`,
-`__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`, and
-`__HM_SESS_VARS_SOURCED`. At runtime `PATH` is
-`/run/nwrap/profile/bin`, or `/run/nwrap/bin:/run/nwrap/profile/bin` when
-container support is enabled.
+The launcher rejects [reserved environment names](configuration.md#environment-variables)
+in config and `--env` for every profile. `crates/nwrap-env` defines the fixed
+payload environment used by `nwrap-enter` and reserves all its keys alongside
+`PATH`, `HOME`, `NWRAP_UID`, `NWRAP_GID`, and `NWRAP_USER` set by the launcher.
 
 ## Development & testing
 
@@ -192,6 +185,10 @@ in the profile, not on the user's `PATH`.
 
 Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
 `bubblewrap`, and `just`; `nix` comes from the host `PATH`).
+The dev shell and Crane builds supply the same compile-time store paths via
+`NWRAP_SETPRIV`, `NWRAP_FINDMNT`, and `NWRAP_CA_BUNDLE`. These dependencies
+come from the nwrap package, not the `pkgs` passed to `lib.buildSandbox`.
+Changing them requires rebuilding nwrap.
 
 ```sh
 just check             # cargo fmt --check, clippy -D warnings, unit + fast tests

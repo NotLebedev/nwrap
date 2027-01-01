@@ -8,38 +8,7 @@ nwrap:
 let
   lib = pkgs.lib;
   profile = "/run/nwrap/profile";
-  caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
   daemonSocket = "/nix/var/nix/daemon-socket/socket";
-  fixedEnv = {
-    NIX_REMOTE = "daemon";
-    NIX_DAEMON_SOCKET_PATH = daemonSocket;
-    NIX_CONFIG = "experimental-features = nix-command flakes";
-    SSL_CERT_FILE = caBundle;
-    NIX_SSL_CERT_FILE = caBundle;
-    NODE_EXTRA_CA_CERTS = caBundle;
-    TMPDIR = "/tmp";
-    # Prevent host session setup in interactive shells from replacing the
-    # sandbox PATH with host-only directories.
-    __NIXOS_SET_ENVIRONMENT_DONE = "1";
-    __NIX_DARWIN_SET_ENVIRONMENT_DONE = "1";
-    __HM_SESS_VARS_SOURCED = "1";
-  };
-  # The launcher rejects config and --env names listed in this file.
-  reservedEnv = [
-    "PATH"
-    "HOME"
-    "NWRAP_UID"
-    "NWRAP_GID"
-    "NWRAP_USER"
-  ]
-  ++ builtins.attrNames fixedEnv;
-  enterConfig = pkgs.writeText "nwrap-enter.json" (
-    builtins.toJSON {
-      fixed_env = fixedEnv;
-      setpriv = lib.getExe' pkgs.util-linux "setpriv";
-      findmnt = lib.getExe' pkgs.util-linux "findmnt";
-    }
-  );
   shellExe = lib.getExe interactiveShell;
 
   env = lib.getExe' pkgs.coreutils-full "env";
@@ -175,8 +144,6 @@ pkgs.buildEnv {
       name: script: ''install -m755 ${script} "$out/${name}"''
     ) shellScripts}
     install -m755 ${nwrap}/libexec/nwrap-enter "$out/enter"
-    ln -s ${enterConfig} "$out/enter.json"
     ln -sf ${shellExe} "$out/shell"
-    printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
   '';
 }

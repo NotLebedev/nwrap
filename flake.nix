@@ -46,6 +46,11 @@
         src = craneLib.cleanCargoSource ./.;
         cargoExtraArgs = "--locked --workspace";
         strictDeps = true;
+        env = {
+          NWRAP_SETPRIV = pkgs.lib.getExe' pkgs.util-linux "setpriv";
+          NWRAP_FINDMNT = pkgs.lib.getExe' pkgs.util-linux "findmnt";
+          NWRAP_CA_BUNDLE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        };
       };
 
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
@@ -95,6 +100,7 @@
       };
 
       devShells.${system}.default = craneLib.devShell {
+        inherit (commonArgs) env;
         packages = with pkgs; [
           bubblewrap
           just

@@ -21,7 +21,7 @@ pub struct Options {
     #[arg(short = 'm', long = "mount", value_name = "SPEC")]
     pub mounts: Vec<String>,
 
-    /// Environment variable KEY=VALUE to set inside the sandbox; repeatable
+    /// Set KEY=VALUE inside the sandbox; repeatable. Names reserved by nwrap are rejected
     #[arg(
         short = 'e',
         long = "env",

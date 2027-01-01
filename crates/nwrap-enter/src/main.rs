@@ -1,7 +1,6 @@
 //! Namespace-root entrypoint. Only the launcher selects which directories to
 //! hand off; verify their backing mounts here, after Bubblewrap has set them up.
 
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::io;
@@ -12,17 +11,8 @@ use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{self, AtFlags, Gid, Mode, OFlags, ResolveFlags, StatxFlags, Uid};
-use serde::Deserialize;
 
 const PROFILE: &str = "/run/nwrap/profile";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Profile {
-    setpriv: PathBuf,
-    findmnt: PathBuf,
-    fixed_env: BTreeMap<String, String>,
-}
 
 struct User {
     uid: Uid,
@@ -39,7 +29,6 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode> {
-    let profile = read_profile()?;
     let user = read_user()?;
 
     // Only the first two separators belong to us; preserve all payload bytes.
@@ -50,29 +39,20 @@ fn run() -> Result<ExitCode> {
     let payload = groups.next().unwrap_or_default();
     ensure!(!payload.is_empty(), "missing payload");
 
-    hand_off(homes, overlays, &user, &profile.findmnt)?;
-    if !activate(&profile.setpriv, &user) {
+    hand_off(homes, overlays, &user)?;
+    if !activate(&user) {
         return Ok(ExitCode::from(66));
     }
 
-    let error = setpriv(&profile.setpriv, user.uid, user.gid)
+    let error = setpriv(user.uid, user.gid)
         .arg(format!("{PROFILE}/check-nix-and-exec"))
         .args(payload)
         .env_remove("NWRAP_UID")
         .env_remove("NWRAP_GID")
         .env_remove("NWRAP_USER")
-        .envs(profile.fixed_env)
+        .envs(nwrap_env::FIXED_ENV.iter().copied())
         .exec();
     Err(error).context("cannot drop privileges for payload")
-}
-
-fn read_profile() -> Result<Profile> {
-    let bytes = std::fs::read(format!("{PROFILE}/enter.json")).context("cannot read enter.json")?;
-    let profile: Profile = serde_json::from_slice(&bytes).context("invalid enter.json")?;
-    if !profile.setpriv.is_absolute() || !profile.findmnt.is_absolute() {
-        bail!("enter.json requires absolute tool paths");
-    }
-    Ok(profile)
 }
 
 fn read_user() -> Result<User> {
@@ -95,7 +75,7 @@ fn read_user() -> Result<User> {
     })
 }
 
-fn hand_off(homes: &[OsString], overlays: &[OsString], user: &User, findmnt: &Path) -> Result<()> {
+fn hand_off(homes: &[OsString], overlays: &[OsString], user: &User) -> Result<()> {
     let chown = |dir: &OwnedFd, path: &Path| {
         fs::fchown(dir, Some(user.uid), Some(user.gid))
             .with_context(|| format!("cannot chown {}", path.display()))
@@ -107,7 +87,7 @@ fn hand_off(homes: &[OsString], overlays: &[OsString], user: &User, findmnt: &Pa
         chown(&dir, path)?;
     }
     for path in overlays.iter().map(Path::new) {
-        let dir = open_overlay(path, findmnt)
+        let dir = open_overlay(path)
             .with_context(|| format!("not a private temporary overlay root: {}", path.display()))?;
         chown(&dir, path)?;
         fs::fchmod(dir, Mode::RWXU).with_context(|| format!("cannot chmod {}", path.display()))?;
@@ -116,8 +96,8 @@ fn hand_off(homes: &[OsString], overlays: &[OsString], user: &User, findmnt: &Pa
 }
 
 // Hooks run as capability-free namespace root, not as the payload user.
-fn activate(program: &Path, user: &User) -> bool {
-    setpriv(program, Uid::ROOT, Gid::ROOT)
+fn activate(user: &User) -> bool {
+    setpriv(Uid::ROOT, Gid::ROOT)
         .arg(format!("{PROFILE}/activate"))
         .env_clear()
         .env("PATH", format!("{PROFILE}/bin"))
@@ -133,8 +113,8 @@ fn activate(program: &Path, user: &User) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn setpriv(program: &Path, uid: Uid, gid: Gid) -> Command {
-    let mut cmd = Command::new(program);
+fn setpriv(uid: Uid, gid: Gid) -> Command {
+    let mut cmd = Command::new(env!("NWRAP_SETPRIV"));
     cmd.arg(format!("--reuid={uid}"))
         .arg(format!("--regid={gid}"))
         .args([
@@ -155,7 +135,7 @@ fn open_dir(path: &Path, resolve: ResolveFlags) -> Result<OwnedFd> {
     Ok(fs::openat2(fs::CWD, path, flags, Mode::empty(), resolve)?)
 }
 
-fn open_overlay(path: &Path, findmnt: &Path) -> Result<OwnedFd> {
+fn open_overlay(path: &Path) -> Result<OwnedFd> {
     let dir = open_dir(path, ResolveFlags::empty())?;
     let stat = fs::fstat(&dir)?;
     ensure!(stat.st_uid == 0 && stat.st_gid == 0, "not owned by root");
@@ -176,7 +156,7 @@ fn open_overlay(path: &Path, findmnt: &Path) -> Result<OwnedFd> {
 
     // Match the pinned mount and its planned location without resolving the
     // target again. Normalize redundant slashes and `.` like the mount planner.
-    let output = Command::new(findmnt)
+    let output = Command::new(env!("NWRAP_FINDMNT"))
         .env_clear()
         .args(["-krnC", "-o", "FSTYPE,FSROOT,FS-OPTIONS", "--id"])
         .arg(id.to_string())
