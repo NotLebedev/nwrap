@@ -9,6 +9,8 @@ variable handling, exit codes, and standalone (non-Home Manager) usage.
   and set to `0`. The control was added in Linux 6.2; a backport works too.
   The setting disables legacy terminal input injection, not all terminal
   interactions.
+  Directory handoff requires `openat2` (Linux 5.6); `:ro+w` also needs mount
+  IDs from `statx` (Linux 5.8). These calls must be allowed by the host.
 - **Working Linux namespaces**: user, mount, PID, IPC, and UTS. `unshare` and
   Bubblewrap verify these during startup. The user namespace needs subordinate
   UID/GID mappings and privileged `newuidmap` and `newgidmap` helpers (typically
@@ -217,7 +219,7 @@ rebuilt from:
 4. Fixed variables exported by the base profile during entry.
 
 Config and `--env` are trusted launcher input. Their variables intentionally
-reach the trusted profile `enter` script before it drops namespace-root
+reach the trusted profile `enter` executable before it drops namespace-root
 privileges, so custom entry scripts can receive settings this way. Package
 activation scripts are separate and run with the clean environment described
 above.

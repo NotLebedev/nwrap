@@ -56,7 +56,7 @@ for shebang compatibility.
    rebuilding it from config and `--env` variables (plus `TERM` when stdin and
    stdout are terminals).
    Config and `--env` are trusted input: the variables intentionally reach the
-   trusted profile entry script before it drops privileges. Activation separately
+   trusted profile entrypoint before it drops privileges. Activation separately
    runs with a fixed environment.
 4. In container mode, `bwrap` mounts the inherited binaries read-only at
    `/run/nwrap/helper` and `/run/nwrap/shim`, then runs
@@ -79,9 +79,9 @@ for shebang compatibility.
    absent. See [containers.md](containers.md) for the full container-support
    architecture and isolation trade-offs.
 5. `/run/nwrap/profile/enter` starts as container root:
-   - Verifies that the listed private home directories still live on the root
-     tmpfs and gives the invoking UID/GID ownership of just those directories.
-     It does not recursively change ownership or touch host-backed mounts.
+   - Opens each private home directory with `openat2` from `/`, refusing
+     symlinks and mount crossings (`RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`).
+     `fchown` transfers only the opened directory, never its contents.
    - Verifies each listed temporary overlay root and hands it to the invoking
      UID/GID with mode `0700`. See [Temporary overlays](#temporary-overlays).
    - Runs `/run/nwrap/profile/activate` via `setpriv` with zero capabilities,
@@ -111,9 +111,7 @@ interpreted scripts in that phase unless there's a compelling reason; document
 any exception here. In particular, keep filesystem checks and ownership changes
 on the same open file descriptor rather than passing paths between tools.
 
-The current `enter` script is an exception: it still handles ownership and
-invokes `setpriv`. Don't extend it with new privileged setup. Short scripts are
-appropriate for orchestration after dropping capabilities, including `/etc`
+Short scripts are appropriate after dropping capabilities, including `/etc`
 setup, package hooks, and the daemon check. Keep package hooks in the separate
 capability-free activation process. They're trusted to modify the writable
 sandbox configuration, including replacing symlinks in `/etc`.
@@ -128,10 +126,12 @@ sandbox configuration, including replacing symlinks in `/etc`.
    for its upper layer and work directory. Neither backing directory is exposed
    in the sandbox. Later binds can mount inside an overlay or cover it entirely;
    the launcher passes only uncovered roots to `enter`.
-3. **Hand off in `enter`.** Before activation, `enter` checks the destination
-   for symlinks, opens it, and identifies the pinned mount in the kernel mount
-   table through procfs. It requires a namespace-root-owned mount root with the
-   filesystem type and upper directory expected from `--tmp-overlay`. If any
+3. **Hand off in `enter`.** Before activation, `enter` opens the destination
+   with `openat2` forbidding symlinks. It verifies root ownership and a different
+   device from the parent, then obtains the mount ID from the FD with `statx`.
+   `findmnt` matches that ID and the normalized destination in procfs without
+   re-resolving the path. It must report an overlay rooted at `/` with the
+   temporary upper directory expected from `--tmp-overlay`. If any
    check fails, launch stops. Otherwise it gives the invoking UID/GID ownership
    and sets mode `0700` through the same FD, then closes it. A host-backed
    ancestor moving during startup cannot redirect those changes. The handoff
@@ -152,6 +152,9 @@ sandbox configuration, including replacing symlinks in `/etc`.
   `etc/ssl/certs`).
 - `enter` — trusted executable sandbox entrypoint. Its argument order is
   `<private-home-dirs...> -- <overlay-dirs...> -- <payload...>`.
+  The Rust entrypoint reads `enter.json` from the read-only profile for the
+  absolute `setpriv` and `findmnt` paths and the fixed payload environment.
+- `activate` — capability-free setup program run before switching to the user.
 - `check-nix-and-exec` — executable invoked by `enter` after dropping
   privileges. It execs the command only after verifying daemon trust.
 - `shell` — executable (or symlink to executable) default interactive shell.
@@ -181,9 +184,11 @@ container support is enabled.
 `crates/nwrap` builds the user-facing CLI and launch planner. Keep helper
 protocols in sibling executables rather than adding hidden launcher modes.
 `crates/nwrap-containers` builds the mapping helper and shim and contains a Rust
-library shared only by those two binaries. The Nix package installs all three
-executables in the same `bin/`; the launcher finds the helper and shim next to
-itself.
+library shared only by those two binaries. The Nix package installs these three
+executables in `bin/`; the launcher finds the helper and shim next to itself.
+`crates/nwrap-enter` builds the shared entrypoint for both modes. The package
+keeps it in `libexec/nwrap-enter`, and `lib.buildSandbox` installs it as `enter`
+in the profile, not on the user's `PATH`.
 
 Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
 `bubblewrap`, and `just`; `nix` comes from the host `PATH`).

@@ -382,11 +382,12 @@ fn command_arguments_and_exit_code_are_preserved() {
         r#"printf "%s|" "$@"; exit 42"#,
         "sh",
         "one",
+        "--",
         "two words",
     ]);
 
     assert_exit(&out, 42);
-    assert_eq!(stdout(&out), "one|two words|");
+    assert_eq!(stdout(&out), "one|--|two words|");
 }
 
 #[test]
@@ -761,14 +762,16 @@ fn environment_flag_sets_a_variable() {
     let out = run.nwrap(&[
         "--env",
         "GREETING=hello",
+        "--env",
+        "uid=payload",
         "--",
         "sh",
         "-c",
-        r#"printf "%s" "$GREETING""#,
+        r#"printf "%s" "$GREETING $uid""#,
     ]);
 
     assert_exit(&out, 0);
-    assert_eq!(stdout(&out), "hello");
+    assert_eq!(stdout(&out), "hello payload");
 }
 
 // ---------------------------------------------------------------------------

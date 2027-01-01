@@ -54,6 +54,10 @@
         commonArgs
         // {
           inherit cargoArtifacts;
+          postInstall = ''
+            mkdir -p "$out/libexec"
+            mv "$out/bin/nwrap-enter" "$out/libexec/"
+          '';
           meta.mainProgram = "nwrap";
         }
       );
@@ -74,7 +78,7 @@
 
         shellcheck =
           let
-            scripts = (buildSandbox { inherit pkgs; }).shellScripts;
+            scripts = (buildSandbox package { inherit pkgs; }).shellScripts;
             shellcheck = pkgs.lib.getExe pkgs.shellcheck-minimal;
           in
           pkgs.runCommand "nwrap-shellcheck" { } ''
@@ -96,7 +100,7 @@
           just
         ];
       };
-      lib = { inherit buildSandbox; };
+      lib.buildSandbox = buildSandbox package;
 
       homeManagerModules.default = import ./home-manager.nix {
         defaultPackage = package;

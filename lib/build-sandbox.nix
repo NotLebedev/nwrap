@@ -1,3 +1,4 @@
+nwrap:
 {
   pkgs,
   packages ? [ ],
@@ -32,18 +33,16 @@ let
     "NWRAP_USER"
   ]
   ++ builtins.attrNames fixedEnv;
-  fixedEnvExports = lib.concatMapAttrsStringSep "\n    " (
-    name: value: "export ${name}=${lib.escapeShellArg value}"
-  ) fixedEnv;
+  enterConfig = pkgs.writeText "nwrap-enter.json" (
+    builtins.toJSON {
+      fixed_env = fixedEnv;
+      setpriv = lib.getExe' pkgs.util-linux "setpriv";
+      findmnt = lib.getExe' pkgs.util-linux "findmnt";
+    }
+  );
   shellExe = lib.getExe interactiveShell;
 
-  stat = lib.getExe' pkgs.coreutils-full "stat";
-  realpath = lib.getExe' pkgs.coreutils-full "realpath";
-  chown = lib.getExe' pkgs.coreutils-full "chown";
-  chmod = lib.getExe' pkgs.coreutils-full "chmod";
   env = lib.getExe' pkgs.coreutils-full "env";
-  findmnt = lib.getExe' pkgs.util-linux "findmnt";
-  setpriv = lib.getExe' pkgs.util-linux "setpriv";
   timeout = lib.getExe' pkgs.coreutils-full "timeout";
   nix = lib.getExe' pkgs.nix "nix";
   jq = lib.getExe pkgs.jq;
@@ -133,95 +132,10 @@ let
       *) refuse 'the local Nix daemon did not report whether this user is trusted' ;;
     esac
   '';
-  # Start as namespace root after Bubblewrap sets up the mounts. Give the user
-  # ownership of the listed private home directories and temporary overlay
-  # roots, then run activation and drop privileges for the payload.
-  enter = pkgs.writeShellScript "nwrap-enter" ''
-    set -euo pipefail
-    uid=$NWRAP_UID
-    gid=$NWRAP_GID
-
-    # The launcher skips directories hidden by later binds. Before chowning
-    # each remaining directory, check that it still lives on the root tmpfs.
-    root_dev=$(${stat} -c %d /)
-    while [ "$1" != -- ]; do
-      if [ ! -d "$1" ] || [ -L "$1" ] ||
-         [ "$(${stat} -c %d -- "$1")" != "$root_dev" ]; then
-        printf 'nwrap: not a private home directory: %s\n' "$1" >&2
-        exit 1
-      fi
-      ${chown} --no-dereference -- "$uid:$gid" "$1"
-      shift
-    done
-    shift
-
-    own_overlay() (
-      [ -d "$1" ] && [ ! -L "$1" ] || return 1
-      IFS= read -r -d "" target < <(${realpath} -ez -- "$1") || return 1
-      IFS= read -r -d "" lexical < <(${realpath} -sz -- "$1") || return 1
-      [ "$target" = "$lexical" ] || return 1
-
-      # Keep the checked inode even if a host-backed ancestor moves. The
-      # trailing /. requires a directory even if the path changes at open.
-      exec {fd}<"$target/." || return 1
-      pinned=/proc/self/fd/$fd
-      fdinfo=/proc/self/fdinfo/$fd
-      [ "$(${stat} -f -c %T -- /proc /proc/self/fd "$fdinfo" /proc/self/mountinfo)" \
-        = $'proc\nproc\nproc\nproc' ] || return 1
-      [ "$(${stat} -Lc '%u:%g' -- "$pinned")" = '0:0' ] || return 1
-      # The private overlay is a different filesystem from its parent. A
-      # subdirectory has the same mount ID as the root, but not this boundary.
-      device=$(${stat} -Lc %d -- "$pinned") || return 1
-      parent_device=$(${stat} -Lc %d -- "$pinned/..") || return 1
-      [ "$device" != "$parent_device" ] || return 1
-      mount_id=
-      while read -r key value; do
-        if [ "$key" = mnt_id: ]; then
-          mount_id=$value
-          break
-        fi
-      done < "$fdinfo"
-      [[ $mount_id =~ ^[0-9]+$ ]] || return 1
-      mnt=$(${env} -i ${findmnt} \
-        -krn -o FSTYPE,FSROOT,FS-OPTIONS --id "$mount_id" --mountpoint "$target") || return 1
-      case "$mnt" in
-        overlay\ /\ *,upperdir=/tmp-overlay-upper-*) ;;
-        *) return 1 ;;
-      esac
-      # Follow the FD magic link as an intermediate component, not a mutable
-      # destination path. The final component (.) is the pinned directory.
-      ${chown} --no-dereference -- "$uid:$gid" "$pinned/." || return 1
-      ${chmod} 0700 -- "$pinned/." || return 1
-    )
-
-    while [ "$1" != -- ]; do
-      if ! own_overlay "$1"; then
-        printf 'nwrap: not a private temporary overlay root: %s\n' "$1" >&2
-        exit 1
-      fi
-      shift
-    done
-    shift
-
-    # Keep package hooks separate from the payload's environment and stdio.
-    if ! ${env} -i PATH=${profile}/bin HOME=/root \
-      NWRAP_UID="$uid" NWRAP_GID="$gid" NWRAP_USER="''${NWRAP_USER:?}" NWRAP_HOME="''${HOME:?}" \
-      ${setpriv} \
-      --reuid 0 --regid 0 --clear-groups \
-      --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
-      ${profile}/activate </dev/null >&2; then
-      exit 66
-    fi
-
-    unset NWRAP_UID NWRAP_GID NWRAP_USER
-    ${fixedEnvExports}
-    exec ${setpriv} --reuid "$uid" --regid "$gid" --clear-groups \
-      --bounding-set=-all --no-new-privs -- ${profile}/check-nix-and-exec "$@"
-  '';
 
   # Both profile installation and the flake's ShellCheck target use this set.
   shellScripts = {
-    inherit activate enter;
+    inherit activate;
     check-nix-and-exec = checkNixAndExec;
   };
 in
@@ -260,6 +174,8 @@ pkgs.buildEnv {
     ${lib.concatMapAttrsStringSep "\n" (
       name: script: ''install -m755 ${script} "$out/${name}"''
     ) shellScripts}
+    install -m755 ${nwrap}/libexec/nwrap-enter "$out/enter"
+    ln -s ${enterConfig} "$out/enter.json"
     ln -sf ${shellExe} "$out/shell"
     printf '%s\n' ${lib.escapeShellArgs reservedEnv} > "$out/reserved-env"
   '';

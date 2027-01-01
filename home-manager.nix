@@ -8,7 +8,7 @@
 let
   cfg = config.programs.nwrap;
 
-  base = buildSandbox {
+  base = buildSandbox cfg.package {
     inherit pkgs;
     inherit (cfg) packages interactiveShell containersConfig;
   };
