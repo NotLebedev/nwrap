@@ -1,7 +1,5 @@
 //! Environment policy shared by the launcher and sandbox entrypoint.
 
-const CA_BUNDLE: &str = env!("NWRAP_CA_BUNDLE");
-
 /// Set by `nwrap-enter` after activation, before the daemon check and payload.
 pub const FIXED_ENV: &[(&str, &str)] = &[
     ("NIX_REMOTE", "daemon"),
@@ -10,9 +8,6 @@ pub const FIXED_ENV: &[(&str, &str)] = &[
         "/nix/var/nix/daemon-socket/socket",
     ),
     ("NIX_CONFIG", "experimental-features = nix-command flakes"),
-    ("SSL_CERT_FILE", CA_BUNDLE),
-    ("NIX_SSL_CERT_FILE", CA_BUNDLE),
-    ("NODE_EXTRA_CA_CERTS", CA_BUNDLE),
     ("TMPDIR", "/tmp"),
     // Prevent host session setup from replacing PATH in interactive shells.
     ("__NIXOS_SET_ENVIRONMENT_DONE", "1"),

@@ -1,5 +1,5 @@
 {
-  description = "Fixture: a caller of lib.buildSandbox with an extra package and shell";
+  description = "Fixture: a caller of lib.buildSandbox with extra packages and shell";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -23,6 +23,7 @@
           interactiveShell = pkgs.zsh;
           packages = [
             pkgs.hello
+            pkgs.openssl
             # Deliberately reversed: activation follows package names, not list order.
             (hook "activation-second" ''
               printf ' second\n' >> /etc/nwrap-activation
@@ -32,7 +33,7 @@
               test "$HOME" = /root
               test "$PATH" = /run/nwrap/profile/bin
               test -z "''${PAYLOAD_ONLY+x}"
-              test -r /etc/ssl/certs/ca-bundle.crt
+              test -r /etc/ssl/certs/ca-certificates.crt
               grep -Fq "$NWRAP_USER:x:$NWRAP_UID:$NWRAP_GID::$NWRAP_HOME:" /etc/passwd
               grep -Fq "$NWRAP_USER:x:$NWRAP_GID:" /etc/group
               printf '%s:%s\n' "$(id -u)" "$(id -g)" > /run/nwrap/activation-id

@@ -193,10 +193,6 @@ fn base_profile_supplies_tools_and_environment() {
         "test \"$NIX_REMOTE\" = daemon; ",
         "test \"$TMPDIR\" = /tmp; ",
         "test \"$NIX_CONFIG\" = 'experimental-features = nix-command flakes'; ",
-        "test -s \"$SSL_CERT_FILE\"; ",
-        "test \"$NIX_SSL_CERT_FILE\" = \"$SSL_CERT_FILE\"; ",
-        "test \"$NODE_EXTRA_CA_CERTS\" = \"$SSL_CERT_FILE\"; ",
-        "test -d /etc/ssl/certs; ",
         "test -s /etc/containers/policy.json; ",
         "grep -Fq 'docker.io/library/alpine' /etc/containers/registries.conf.d/000-shortnames.conf; ",
         "test -L /bin/sh; ",
@@ -217,6 +213,28 @@ fn base_profile_supplies_tools_and_environment() {
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn clients_discover_the_profile_ca_bundle() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let out = run.sh(r#"
+        set -eu
+        test -z "${SSL_CERT_FILE+x}${NIX_SSL_CERT_FILE+x}${NODE_EXTRA_CA_CERTS+x}"
+        bundle=/etc/ssl/certs/ca-certificates.crt
+        test -s "$bundle"
+        test "$bundle" -ef /etc/ssl/certs/ca-bundle.crt
+        test "$bundle" -ef /etc/pki/tls/certs/ca-bundle.crt
+        test -s /etc/ssl/trust-source/ca-bundle.trust.p11-kit
+        test "$(nix config show ssl-cert-file)" = "$bundle"
+
+        # Verify one root against OpenSSL's default CA file, offline and independent of the clock.
+        openssl x509 -in "$bundle" | openssl verify -no-CApath -no-CAstore -no_check_time
+    "#);
+    assert_exit(&out, 0);
 }
 
 #[test]
@@ -773,7 +791,7 @@ fn writable_file_and_directory_mounts_work_below_a_read_only_mount() {
 
 #[test]
 #[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
-fn environment_flag_sets_a_variable() {
+fn environment_flag_sets_payload_variables_including_ca_overrides() {
     let Some(run) = SandboxRun::start() else {
         return;
     };
@@ -783,14 +801,20 @@ fn environment_flag_sets_a_variable() {
         "GREETING=hello",
         "--env",
         "uid=payload",
+        "--env",
+        "SSL_CERT_FILE=/custom.pem",
+        "--env",
+        "NIX_SSL_CERT_FILE=/nix.pem",
+        "--env",
+        "NODE_EXTRA_CA_CERTS=/node.pem",
         "--",
         "sh",
         "-c",
-        r#"printf "%s" "$GREETING $uid""#,
+        r#"printf "%s" "$GREETING $uid $SSL_CERT_FILE $NIX_SSL_CERT_FILE $NODE_EXTRA_CA_CERTS""#,
     ]);
 
     assert_exit(&out, 0);
-    assert_eq!(stdout(&out), "hello payload");
+    assert_eq!(stdout(&out), "hello payload /custom.pem /nix.pem /node.pem");
 }
 
 // ---------------------------------------------------------------------------

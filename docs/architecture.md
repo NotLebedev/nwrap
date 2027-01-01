@@ -186,9 +186,9 @@ in the profile, not on the user's `PATH`.
 Enter the dev shell with `nix develop` (provides the pinned Rust toolchain,
 `bubblewrap`, and `just`; `nix` comes from the host `PATH`).
 The dev shell and Crane builds supply the same compile-time store paths via
-`NWRAP_SETPRIV`, `NWRAP_FINDMNT`, and `NWRAP_CA_BUNDLE`. These dependencies
-come from the nwrap package, not the `pkgs` passed to `lib.buildSandbox`.
-Changing them requires rebuilding nwrap.
+`NWRAP_SETPRIV` and `NWRAP_FINDMNT`. These tools come from the nwrap package,
+not the `pkgs` passed to `lib.buildSandbox`. Changing them requires rebuilding
+nwrap.
 
 ```sh
 just check             # cargo fmt --check, clippy -D warnings, unit + fast tests

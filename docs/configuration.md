@@ -230,7 +230,6 @@ before launch.
 - `PATH`, `HOME`, `TMPDIR`
 - `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`
 - `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`, `NIX_CONFIG`
-- `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`
 - `__NIXOS_SET_ENVIRONMENT_DONE`, `__NIX_DARWIN_SET_ENVIRONMENT_DONE`,
   `__HM_SESS_VARS_SOURCED`
 
@@ -238,6 +237,18 @@ The sandbox `PATH` is `/run/nwrap/profile/bin`. When container support is
 enabled (config `"containers": true` or `--containers`), it is
 `/run/nwrap/bin:/run/nwrap/profile/bin`; the first directory contains the
 `newuidmap`/`newgidmap` helper shims.
+
+### CA certificates
+
+`lib.buildSandbox` uses the profile's `pkgs.cacert`, not the host trust store.
+Activation exposes the bundle at `/etc/ssl/certs/ca-certificates.crt`, with
+aliases at `/etc/ssl/certs/ca-bundle.crt` and `/etc/pki/tls/certs/ca-bundle.crt`,
+and the p11-kit trust source at `/etc/ssl/trust-source`. These paths are
+available before package hooks run.
+
+`SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, and `NODE_EXTRA_CA_CERTS` are unset by
+default. You can set them through `env` or `--env` if an application needs a
+custom bundle. Use a path accessible inside the sandbox.
 
 ## Exit codes
 

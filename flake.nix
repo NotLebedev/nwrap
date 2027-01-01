@@ -49,7 +49,6 @@
         env = {
           NWRAP_SETPRIV = pkgs.lib.getExe' pkgs.util-linux "setpriv";
           NWRAP_FINDMNT = pkgs.lib.getExe' pkgs.util-linux "findmnt";
-          NWRAP_CA_BUNDLE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };
       };
 

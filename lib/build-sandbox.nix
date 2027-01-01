@@ -16,6 +16,14 @@ let
   nix = lib.getExe' pkgs.nix "nix";
   jq = lib.getExe pkgs.jq;
 
+  # Match NixOS's security/ca.nix layout without importing host trust settings.
+  # cacert already supplies /etc/ssl/certs/ca-bundle.crt.
+  caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+  certificateAliases = pkgs.linkFarm "nwrap-ca-aliases" {
+    "etc/ssl/certs/ca-certificates.crt" = caBundle;
+    "etc/pki/tls/certs/ca-bundle.crt" = caBundle;
+  };
+
   # Use the same policy and short-name aliases as NixOS, without host settings.
   containerConfigFiles = pkgs.linkFarm "nwrap-container-config" (
     if containersConfig == null then
@@ -120,6 +128,8 @@ pkgs.buildEnv {
     pkgs.gnused
     pkgs.nix
     pkgs.cacert
+    pkgs.cacert.p11kit
+    certificateAliases
     pkgs.util-linux
     containerConfigFiles
   ]
