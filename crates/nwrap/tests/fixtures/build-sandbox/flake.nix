@@ -11,6 +11,11 @@
     { nixpkgs, sandboxLib, ... }:
     let
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      hook =
+        name: script:
+        pkgs.runCommand name { passthru.activation = pkgs.writeShellScript name script; } ''
+          mkdir -p "$out"
+        '';
       base =
         profilePkgs:
         sandboxLib.lib.buildSandbox {
@@ -18,18 +23,22 @@
           interactiveShell = pkgs.zsh;
           packages = [
             pkgs.hello
-            (
-              (pkgs.runCommand "activation-fixture" { } ''
-                mkdir -p "$out"
-              '')
-              // {
-                activation = pkgs.writeShellScript "activation-fixture-script" ''
-                  set -eu
-                  printf '%s:%s\n' "$(id -u)" "$(id -g)" > /run/nwrap/activation-id
-                  printf 'activated\n' > /etc/nwrap-activation
-                '';
-              }
-            )
+            # Deliberately reversed: activation follows package names, not list order.
+            (hook "activation-second" ''
+              printf ' second\n' >> /etc/nwrap-activation
+            '')
+            (hook "activation-first" ''
+              set -eu
+              test "$HOME" = /root
+              test "$PATH" = /run/nwrap/profile/bin
+              test -z "''${PAYLOAD_ONLY+x}"
+              test -r /etc/ssl/certs/ca-bundle.crt
+              grep -Fq "$NWRAP_USER:x:$NWRAP_UID:$NWRAP_GID::$NWRAP_HOME:" /etc/passwd
+              grep -Fq "$NWRAP_USER:x:$NWRAP_GID:" /etc/group
+              printf '%s:%s\n' "$(id -u)" "$(id -g)" > /run/nwrap/activation-id
+              cat /proc/$$/status > /run/nwrap/activation-status
+              printf first > /etc/nwrap-activation
+            '')
           ];
         };
       probeBase = script: base (pkgs // { nix = pkgs.writeShellScriptBin "nix" script; });
@@ -37,6 +46,15 @@
     {
       packages.x86_64-linux = {
         sandboxBase = base pkgs;
+        failingActivation = sandboxLib.lib.buildSandbox {
+          inherit pkgs;
+          packages = [
+            (hook "activation-failure" ''
+              echo 'fixture activation failed'
+              exit 42
+            '')
+          ];
+        };
         probeFixtures = pkgs.linkFarm "nwrap-nix-probe-fixtures" (
           builtins.mapAttrs (_: probeBase) {
             untrusted = ''

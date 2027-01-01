@@ -2,6 +2,7 @@
 
 ## Workflow
 
+- Read [the architecture guide](docs/architecture.md) before adding a module or making a significant change.
 - Use the pinned dev shell (`direnv` or `nix develop`). Use the `justfile` recipes rather than ad hoc equivalents.
 - Run `just check` for Rust changes. For sandbox runtime changes, run `RUST_TEST_NOCAPTURE=1 just test-integration` and report `SKIP:` results separately from passes.
 - For Nix changes, run `nixfmt --check` on the changed files and `just nix-check`. Use `just nix-build` to verify packaging; Git-backed flake builds omit untracked files.

@@ -198,8 +198,8 @@ host-mounted files such as `/etc/hosts` and `/etc/resolv.conf`).
 - **Ordering**: scripts run in ascending `package.name` order, after profile
   `/etc/*` symlinks and `/etc/passwd`/`/etc/group` are created.
 - **Environment**: scripts run with a clean environment (`PATH=/run/nwrap/profile/bin`,
-  `HOME=/root`) plus `NWRAP_UID`, `NWRAP_GID`, and `NWRAP_USER` describing the
-  invoking user.
+  `HOME=/root`) plus `NWRAP_UID`, `NWRAP_GID`, `NWRAP_USER`, and `NWRAP_HOME`
+  describing the invoking user and their sandbox home.
 - **Output & failure**: stdout is redirected to stderr; a non-zero exit aborts
   sandbox startup with exit code `66`.
 - **Permissions**: scripts run as container UID 0 with zero capabilities, so

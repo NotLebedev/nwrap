@@ -207,22 +207,25 @@ fn activation_runs_as_root_before_the_payload() {
         return;
     };
 
-    // The fixture activation script records the identities it saw and writes to
-    // the tmpfs `/etc`; the payload runs as the invoking user, has no
-    // capabilities, and cannot undo any of it.
-    let probe = concat!(
-        "set -e; ",
-        "test \"$(cat /run/nwrap/activation-id)\" = 0:0; ",
-        "test \"$(id -u)\" -ne 0; ",
-        "test \"$(id -g)\" -ne 0; ",
-        "test \"$(cat /etc/nwrap-activation)\" = activated; ",
-        "grep -q \":x:$(id -u):$(id -g):\" /etc/passwd; ",
-        "grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status; ",
-        "grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; ",
-        "test -d /root; ",
-        "! touch /root/nwrap-probe 2>/dev/null; ",
-        "! touch /etc/nwrap-probe 2>/dev/null"
-    );
+    let probe = r#"
+        set -eu
+        test "$PAYLOAD_ONLY" = visible
+        test "$(cat /etc/nwrap-activation)" = 'first second'
+        test "$(cat /run/nwrap/activation-id)" = 0:0
+        for field in CapInh CapPrm CapEff CapBnd CapAmb; do
+            grep -Eq "^$field:[[:space:]]*0+$" /run/nwrap/activation-status
+        done
+        grep -Eq '^NoNewPrivs:[[:space:]]*1$' /run/nwrap/activation-status
+
+        test "$(id -u)" -ne 0
+        test "$(id -g)" -ne 0
+        grep -q ":x:$(id -u):$(id -g):" /etc/passwd
+        grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status
+        grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
+        test -d /root
+        test ! -w /root
+        test ! -w /etc
+    "#;
     // Restrictive host permissions must not leak into the generated /etc files.
     let out = Command::new("sh")
         .current_dir(run.workspace.path())
@@ -231,13 +234,37 @@ fn activation_runs_as_root_before_the_payload() {
         .env("XDG_CACHE_HOME", run.sandbox.home.join(".cache"))
         .env("TMPDIR", run.tmp.path())
         .stdin(Stdio::null())
-        .args(["-c", "umask 077; exec \"$1\" -- sh -c \"$2\"", "sh"])
+        .args(["-c", "umask 077; exec \"$@\"", "sh"])
         .arg(bin_path())
+        .args(["--env", "PAYLOAD_ONLY=visible", "--", "sh", "-c"])
         .arg(probe)
         .output()
         .expect("run nwrap under umask 077");
 
     assert_exit(&out, 0);
+}
+
+#[test]
+#[ignore = "needs bubblewrap, a store-based nix with a running daemon, and x86_64"]
+fn activation_failure_stops_before_the_payload() {
+    let Some(run) = SandboxRun::start() else {
+        return;
+    };
+    let base = build_fixture("failingActivation");
+    let config = run.tmp.path().join("failure.json");
+    fs::write(&config, serde_json::json!({"base": base}).to_string()).expect("write config");
+    let out = run.nwrap(&[
+        "--allow-untrusted-workspace",
+        "--config",
+        path_str(&config),
+        "--",
+        "touch",
+        "payload-ran",
+    ]);
+    assert_exit(&out, 66);
+    assert!(stderr(&out).contains("fixture activation failed"));
+    assert_eq!(stdout(&out), "");
+    assert!(!run.workspace.path().join("payload-ran").exists());
 }
 
 #[test]

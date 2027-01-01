@@ -29,6 +29,7 @@
         overlays = [ (import rust-overlay) ];
       };
 
+      buildSandbox = import ./lib/build-sandbox.nix;
       cargoToml = fromTOML (builtins.readFile ./Cargo.toml);
 
       # The toolchain is pinned by `rust-toolchain.toml`; `rust-overlay` is
@@ -71,6 +72,16 @@
           }
         );
 
+        shellcheck =
+          let
+            scripts = (buildSandbox { inherit pkgs; }).shellScripts;
+            shellcheck = pkgs.lib.getExe pkgs.shellcheck-minimal;
+          in
+          pkgs.runCommand "nwrap-shellcheck" { } ''
+            ${shellcheck} ${pkgs.lib.escapeShellArgs (builtins.attrValues scripts)}
+            touch "$out"
+          '';
+
         tests = craneLib.cargoTest (
           commonArgs
           // {
@@ -85,11 +96,11 @@
           just
         ];
       };
-      lib.buildSandbox = import ./lib/build-sandbox.nix;
+      lib = { inherit buildSandbox; };
 
       homeManagerModules.default = import ./home-manager.nix {
         defaultPackage = package;
-        buildSandbox = import ./lib/build-sandbox.nix;
+        inherit buildSandbox;
       };
     };
 }

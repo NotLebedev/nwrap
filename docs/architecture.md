@@ -104,6 +104,20 @@ Namespace setup and mount errors abort launch before activation or the payload.
 Cgroup isolation is best-effort; the mapping broker and container-only mounts
 are only set up in container mode.
 
+### Where scripts belong
+
+Use Rust for code that runs with namespace capabilities. Avoid Bash and other
+interpreted scripts in that phase unless there's a compelling reason; document
+any exception here. In particular, keep filesystem checks and ownership changes
+on the same open file descriptor rather than passing paths between tools.
+
+The current `enter` script is an exception: it still handles ownership and
+invokes `setpriv`. Don't extend it with new privileged setup. Short scripts are
+appropriate for orchestration after dropping capabilities, including `/etc`
+setup, package hooks, and the daemon check. Keep package hooks in the separate
+capability-free activation process. They're trusted to modify the writable
+sandbox configuration, including replacing symlinks in `/etc`.
+
 ## Temporary overlays
 
 1. **Plan on the host.** The launcher checks that each `:ro+w` source is a
@@ -180,6 +194,10 @@ just test-integration  # end-to-end sandbox tests (requires bwrap, userns, nix d
 just nix-check         # run flake checks (format, lints, tests)
 just nix-build         # build ./result/bin/nwrap (LTO, stripped)
 ```
+
+Register new profile shell scripts in `shellScripts` in `lib/build-sandbox.nix`.
+That set drives both installation and the `shellcheck` flake check, which
+`just nix-check` runs on the generated scripts for the default profile.
 
 `just test-integration` builds all workspace binaries, then runs the launcher’s
 end-to-end tests in `crates/nwrap/tests/integration.rs`. The tests are ignored by
